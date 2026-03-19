@@ -1,3 +1,4 @@
+const fs = require("fs");
 const sharp = require("sharp");
 const readline = require("readline");
 const { captureBoard, createContrastImage } = require("./lib/image");
@@ -42,6 +43,13 @@ const SCAN_PATH = "/sudoku/9/scan";
 
 const CONTRAST_MULTIPLIER = 4;
 const CONTRAST_OFFSET = -100;
+// Attempt 1 always uses CONTRAST_MULTIPLIER / CONTRAST_OFFSET (4, -100).
+// These run only if attempt 1 fails, reusing the same open Chrome session.
+const ICE_RETRY_PROFILES = [
+    { label: "medium contrast (3, -70)", multiplier: 3, offset: -70 },
+    { label: "soft contrast (2, -40)", multiplier: 2, offset: -40 },
+    { label: "raw crop", raw: true }
+];
 const ICE_MIN_PIXEL_FRACTION = 0.3;
 
 const ICE_CELL_INSET_FRACTION = 0.20; // pulls flanking samples off the beveled rim
@@ -1260,11 +1268,80 @@ async function promptIceMode() {
 
 // ---------- MAIN ----------
 
+function isRetryableScanError(err) {
+    if (!err) return false;
+    if (
+        err.code === "INVALID_SCAN_VALUE" ||
+        err.code === "INVALID_GIVENS" ||
+        err.code === "UNSOLVABLE_SCAN"
+    ) {
+        return true;
+    }
+
+    const msg = String(err.message || "");
+    return (
+        /unexpected scan response/i.test(msg) ||
+        /characters not recognized/i.test(msg)
+    );
+}
+
+function saveScanFailureDebugImage() {
+    try {
+        if (fs.existsSync(CROP_FILE)) {
+            fs.copyFileSync(CROP_FILE, DEBUG_UNEXPECTED_FILE);
+            console.warn(`Saved failed board crop to ${DEBUG_UNEXPECTED_FILE}.`);
+        }
+    } catch (copyErr) {
+        console.warn(`Could not save ${DEBUG_UNEXPECTED_FILE}: ${copyErr.message}`);
+    }
+}
+
+function isRetryableScanError(err) {
+    return Boolean(
+        err &&
+        (err.code === "INVALID_SCAN_VALUE" ||
+            err.code === "UNEXPECTED_SCAN_RESPONSE" ||
+            err.code === "INVALID_GIVENS" ||
+            err.code === "UNSOLVABLE_SCAN")
+    );
+}
+
+function saveScanFailureDebugImage() {
+    try {
+        if (fs.existsSync(CROP_FILE)) {
+            fs.copyFileSync(CROP_FILE, DEBUG_UNEXPECTED_FILE);
+            console.warn(`Saved failed board crop to ${DEBUG_UNEXPECTED_FILE}.`);
+        }
+    } catch (copyErr) {
+        console.warn(`Could not save ${DEBUG_UNEXPECTED_FILE}: ${copyErr.message}`);
+    }
+}
+
+function buildIceRetryImages() {
+    return ICE_RETRY_PROFILES.map(profile => {
+        if (profile.raw) {
+            return { file: CROP_FILE, label: profile.label };
+        }
+        return {
+            file: CONTRAST_FILE,
+            label: profile.label,
+            prepare: () =>
+                createContrastImage({
+                    inputFile: CROP_FILE,
+                    outputFile: CONTRAST_FILE,
+                    multiplier: profile.multiplier,
+                    offset: profile.offset
+                })
+        };
+    });
+}
+
 async function solveAndPlanIce(mode) {
     let bounds = null;
     let ice = [];
     let original = null;
-    const maxRecaptures = 2;
+    let solution = null;
+    const maxRecaptures = 1;
 
     for (let captureAttempt = 1; captureAttempt <= maxRecaptures + 1; captureAttempt++) {
         await captureBoard(CROP_FILE);
@@ -1279,6 +1356,7 @@ async function solveAndPlanIce(mode) {
         ice = await detectIce(bounds);
 
         if (ice.length === 0) {
+            saveScanFailureDebugImage();
             throw new Error(
                 "No ice blocks detected. Adjust isIceColor() and " +
                 "ICE_MIN_PIXEL_FRACTION for your game's colors."
@@ -1297,19 +1375,38 @@ async function solveAndPlanIce(mode) {
                 CONTRAST_FILE,
                 page => scanBoard(page, CONTRAST_FILE, SCAN_PATH, {
                     logGrid: true,
-                    retryImages: [CROP_FILE]
+                    retryImages: buildIceRetryImages()
                     // Optional escape hatch ONLY if an actual blue ice tile repeatedly scans as "O"/"0":
                     // allowZeroAtIndices: ice.map(block => block.index)
                 }),
                 { uploadWaitMs: 1000 }
             );
+
+            try {
+                validateGivens(original);
+            } catch (validationErr) {
+                validationErr.code = validationErr.code || "INVALID_GIVENS";
+                throw validationErr;
+            }
+
+            const candidateSolution = [...original];
+            if (!solve(candidateSolution)) {
+                const unsolvableErr = new Error(
+                    "No Sudoku solution found. Check the crop and scan results."
+                );
+                unsolvableErr.code = "UNSOLVABLE_SCAN";
+                throw unsolvableErr;
+            }
+
+            solution = candidateSolution;
             break;
         } catch (err) {
-            if (err.code !== "INVALID_SCAN_VALUE" || captureAttempt > maxRecaptures) {
+            if (!isRetryableScanError(err) || captureAttempt > maxRecaptures) {
+                saveScanFailureDebugImage();
                 throw err;
             }
             console.warn(
-                `\nRe-capturing board (${captureAttempt}/${maxRecaptures}) after invalid scan: ${err.message}`
+                `\nRe-capturing board (${captureAttempt}/${maxRecaptures}) after scan failure: ${err.message}`
             );
             await sleep(700);
         }
@@ -1326,16 +1423,6 @@ async function solveAndPlanIce(mode) {
         console.warn(
             `\nWarning: ${missedGivens.length} non-ice cell(s) appear occupied in ${CROP_FILE} ` +
             `but scanned as empty/O: ${desc}. Excluding from playable moves.`
-        );
-    }
-
-    validateGivens(original);
-
-    const solution = [...original];
-
-    if (!solve(solution)) {
-        throw new Error(
-            "No Sudoku solution found. Check the crop and scan results."
         );
     }
 
