@@ -9,12 +9,11 @@ The scripts capture your Sudoku board, send a screenshot to an online Sudoku sca
 - **Classic Sudoku** — Solves standard daily challenges.
 - **Irregular Sudoku** — Handles puzzles with irregularly shaped regions.
 - **Ice Sudoku** — Attempts to solve ice challenges by accounting for ice-block mechanics. Results can vary, but it will typically get you most of the way through a puzzle.
-- **Partial solving modes** — Solve only part of a board for challenges that require it.
-- **Automatic input** — Uses mouse and keyboard input to fill in the solution.
+
 
 ## Requirements
 
-- [Microsoft Sudoku](https://apps.microsoft.com/) — Windows desktop version
+- [Microsoft Sudoku](https://apps.microsoft.com/detail/9wzdncrfhv60) — Windows desktop version
 - [Node.js](https://nodejs.org/)
 - An ad blocker (recommended, as ads can occasionally interrupt the process)
 - [Visual Studio Code](https://code.visualstudio.com/) (optional, but helpful for editing configuration and using the terminal)
