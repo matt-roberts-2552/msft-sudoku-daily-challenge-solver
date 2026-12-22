@@ -7,9 +7,13 @@ const {
     applyMaskAndSolve
 } = require("./lib/browser");
 const { solve, validateSolution, printBoard } = require("./lib/solver");
-const { promptAreaMode, enterSolution } = require("./lib/input");
+const { promptAreaMode, promptFarmCount } = require("./lib/input");
+const { runFarmLoop } = require("./lib/farm");
 
 const DRY_RUN = false;
+const DEFAULT_COMPLETIONS = 1;
+const STOP_KEY = "Escape";
+
 const SUDOKU_URL = "https://sudokuspoiler.com/irregularsudoku/9";
 const SCAN_PATH = "/irregularsudoku/9/scan";
 
@@ -317,9 +321,7 @@ async function detectIrregularMask() {
     return mask;
 }
 
-async function main() {
-    const mode = await promptAreaMode();
-
+async function solveIrregularOnce() {
     await captureBoard(CROP_FILE);
     await createContrastImage({
         inputFile: CROP_FILE,
@@ -361,19 +363,22 @@ async function main() {
         printBoard(solution, "Verified solved grid:");
     });
 
-    if (mode === "n") {
-        console.log("\nSolve-only mode selected. No digits were entered.");
-        return;
-    }
+    return { original, solution };
+}
 
-    console.log("\nBrowser closed. Preparing to enter the solution...");
+async function main() {
+    const mode = await promptAreaMode();
+    const targetCount = await promptFarmCount(mode, DEFAULT_COMPLETIONS);
 
-    await enterSolution(original, solution, {
+    await runFarmLoop({
+        gameName: "Irregular",
         mode,
+        targetCount,
         dryRun: DRY_RUN,
-        stopKey: "Escape", // Change to e.g. "F12" if Escape pauses the game
+        stopKey: STOP_KEY,
+        delays: DELAYS,
         focusDelayMs: 3000,
-        ...DELAYS
+        solvePuzzle: solveIrregularOnce
     });
 }
 

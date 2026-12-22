@@ -2,3 +2,6 @@
 *.png
 /depreciated
 chrome-sudoku-profile/
+calibration/
+calibration.json
+debug-*.png

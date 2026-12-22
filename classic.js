@@ -2,9 +2,13 @@ const { CROP_FILE } = require("./lib/paths");
 const { captureBoard } = require("./lib/image");
 const { withSudokuPage, scanBoard } = require("./lib/browser");
 const { solve, validateGivens, printBoard } = require("./lib/solver");
-const { promptAreaMode, enterSolution } = require("./lib/input");
+const { promptAreaMode, promptFarmCount } = require("./lib/input");
+const { runFarmLoop } = require("./lib/farm");
 
 const DRY_RUN = false;
+const DEFAULT_COMPLETIONS = 1;
+const STOP_KEY = "Escape";
+
 const SUDOKU_URL = "https://sudokuspoiler.com/sudoku/9";
 const SCAN_PATH = "/sudoku/9/scan";
 
@@ -14,9 +18,7 @@ const DELAYS = {
     keyPressDelayMs: 110
 };
 
-async function main() {
-    const mode = await promptAreaMode();
-
+async function solveClassicOnce() {
     await captureBoard(CROP_FILE);
 
     const original = await withSudokuPage(
@@ -34,20 +36,22 @@ async function main() {
     }
 
     printBoard(solution);
+    return { original, solution };
+}
 
-    if (mode === "n") {
-        console.log("\nSolve-only mode selected. No digits were entered.");
-        return;
-    }
+async function main() {
+    const mode = await promptAreaMode();
+    const targetCount = await promptFarmCount(mode, DEFAULT_COMPLETIONS);
 
-    console.log("\nBrowser closed. Preparing to enter the solution...");
-
-    await enterSolution(original, solution, {
+    await runFarmLoop({
+        gameName: "Classic",
         mode,
+        targetCount,
         dryRun: DRY_RUN,
-        stopKey: "Escape", // Change to e.g. "F12" if Escape pauses the game
+        stopKey: STOP_KEY,
+        delays: DELAYS,
         focusDelayMs: 3000,
-        ...DELAYS
+        solvePuzzle: solveClassicOnce
     });
 }
 
