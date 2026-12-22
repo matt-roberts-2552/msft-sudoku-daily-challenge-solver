@@ -1,237 +1,41 @@
-
-const screenshot = require("screenshot-desktop");
 const sharp = require("sharp");
-const robot = require("robotjs");
-const fs = require("fs");
-const path = require("path");
-const { chromium } = require("playwright");
-const { BOARD } = require("./config");
-// ---------- CONFIGURATION ----------
-
-const DIR = __dirname;
-
-const CROP_FILE = path.join(DIR, "sudoku-crop.png");
-const CONTRAST_FILE = path.join(DIR, "sudoku-contrast.png");
-
+const readline = require("readline");
+const { CROP_FILE, CONTRAST_FILE } = require("./lib/paths");
+const { captureBoard, createContrastImage } = require("./lib/image");
+const { withSudokuPage, scanBoard } = require("./lib/browser");
+const { solve, validateGivens, printBoard } = require("./lib/solver");
+const {
+    promptShouldEnter,
+    createExitWatcher,
+    focusBoard,
+    typeDigitAtCell
+} = require("./lib/input");
 
 const DRY_RUN = false;
-
-// Maximum number of ice-breaking moves to recommend/enter.
-// Change this to the actual limit in your game.
 const MAX_MOVES = 30;
-
-// Set false to inspect the plan without entering any numbers.
 const AUTO_ENTER_MOVES = true;
-
-const CELL_DELAY_MS = 700;
-const CLICK_TO_TYPE_DELAY_MS = 100;
-const KEY_PRESS_DELAY_MS = 80;
+const STOP_KEY = "Escape";
 
 const SUDOKU_URL = "https://sudokuspoiler.com/sudoku/9";
+const SCAN_PATH = "/sudoku/9/scan";
 
-// Image contrast used ONLY for digit recognition.
-// Ice detection always uses the original color screenshot.
 const CONTRAST_MULTIPLIER = 4;
 const CONTRAST_OFFSET = -100;
-
-// Initial heuristic for detecting blue/cyan ice.
-// Tune these if your game's ice uses different colors.
-const ICE_MIN_BLUE = 85;
-const ICE_BLUE_RED_RATIO = 1.15;
-const ICE_GREEN_RED_RATIO = 1.03;
 const ICE_MIN_PIXEL_FRACTION = 0.3;
 
-// Assumed health:
-// bright/intact = 3 hits remaining
-// medium/cracked = 2 hits remaining
-// dark/heavily cracked = 1 hit remaining
+const ICE_CELL_INSET_FRACTION = 0.20; // pulls flanking samples off the beveled rim
+const ICE_CRACK_DIP_THRESHOLD = 30;   // raised from 20 to ignore subtle sheen/highlights
+const ICE_EDGE_DIFF_THRESHOLD = 22;   // secondary diagnostic metric
 
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Starting crack-coverage cutoffs (verify in `n` mode via the sorted log).
+const ICE_HP_3_MAX_CRACK = 0.025;     // <= 2.5% crack pixels -> 3 HP (intact)
+const ICE_HP_2_MAX_CRACK = 0.15;     // <= 15% crack pixels -> 2 HP (partly cracked)
 
-// ----------------------------------
-
-async function captureBoard() {
-    const screen = await screenshot({ format: "png" });
-
-    await sharp(screen)
-        .extract({
-            left: BOARD.left,
-            top: BOARD.top,
-            width: BOARD.width,
-            height: BOARD.height
-        })
-        .png()
-        .toFile(CROP_FILE);
-
-    console.log("Saved original color screenshot:", CROP_FILE);
-}
-
-async function createContrastImage() {
-    await sharp(CROP_FILE)
-        .greyscale()
-        .normalize()
-        .linear(CONTRAST_MULTIPLIER, CONTRAST_OFFSET)
-        .png()
-        .toFile(CONTRAST_FILE);
-
-    console.log("Saved high-contrast scan image:", CONTRAST_FILE);
-}
-
-// ---------- DIGIT SCANNING ----------
-
-async function scanBoard(page) {
-    const imageBase64 = fs.readFileSync(CONTRAST_FILE).toString("base64");
-
-    const result = await page.evaluate(async ({ imageBase64 }) => {
-        const binary = atob(imageBase64);
-        const bytes = new Uint8Array(binary.length);
-
-        for (let i = 0; i < binary.length; i++) {
-            bytes[i] = binary.charCodeAt(i);
-        }
-
-        const form = new FormData();
-
-        form.append(
-            "image",
-            new Blob([bytes], { type: "image/png" }),
-            "sudoku.png"
-        );
-
-        const response = await fetch("/sudoku/9/scan", {
-            method: "POST",
-            body: form
-        });
-
-        const text = await response.text();
-
-        if (!response.ok) {
-            throw new Error(
-                `Scan failed: HTTP ${response.status}: ${text}`
-            );
-        }
-
-        try {
-            return JSON.parse(text);
-        } catch {
-            throw new Error(`Scan returned non-JSON data: ${text}`);
-        }
-    }, { imageBase64 });
-
-    if (!Array.isArray(result.grid) || result.grid.length !== 81) {
-        throw new Error(
-            "Unexpected scan response: " + JSON.stringify(result)
-        );
-    }
-
-    console.log("Scan confidence:", result.confidence);
-    console.log("Scanned grid:", result.grid);
-
-    return result.grid.map((value, index) => {
-        const digit = String(value).trim();
-
-        if (digit === "" || digit === "0" || /^[Oo]$/.test(digit)) {
-            return 0;
-        }
-
-        const number = Number(digit);
-
-        if (!Number.isInteger(number) || number < 1 || number > 9) {
-            throw new Error(
-                `Invalid scanned digit "${digit}" at cell ${index + 1}`
-            );
-        }
-
-        return number;
-    });
-}
-
-// ---------- SUDOKU SOLVER ----------
-
-function getCandidates(board, index) {
-    const row = Math.floor(index / 9);
-    const col = index % 9;
-    const used = new Set();
-
-    for (let i = 0; i < 9; i++) {
-        used.add(board[row * 9 + i]);
-        used.add(board[i * 9 + col]);
-    }
-
-    const boxRow = Math.floor(row / 3) * 3;
-    const boxCol = Math.floor(col / 3) * 3;
-
-    for (let r = boxRow; r < boxRow + 3; r++) {
-        for (let c = boxCol; c < boxCol + 3; c++) {
-            used.add(board[r * 9 + c]);
-        }
-    }
-
-    const candidates = [];
-
-    for (let n = 1; n <= 9; n++) {
-        if (!used.has(n)) candidates.push(n);
-    }
-
-    return candidates;
-}
-
-function solve(board) {
-    let bestIndex = -1;
-    let bestCandidates = null;
-
-    for (let i = 0; i < 81; i++) {
-        if (board[i] !== 0) continue;
-
-        const candidates = getCandidates(board, i);
-
-        if (candidates.length === 0) return false;
-
-        if (
-            bestCandidates === null ||
-            candidates.length < bestCandidates.length
-        ) {
-            bestIndex = i;
-            bestCandidates = candidates;
-        }
-
-        if (candidates.length === 1) break;
-    }
-
-    if (bestIndex === -1) return true;
-
-    for (const digit of bestCandidates) {
-        board[bestIndex] = digit;
-
-        if (solve(board)) return true;
-    }
-
-    board[bestIndex] = 0;
-    return false;
-}
-
-function validateGivens(board) {
-    for (let i = 0; i < 81; i++) {
-        const value = board[i];
-
-        if (!Number.isInteger(value) || value < 0 || value > 9) {
-            throw new Error(`Invalid digit at cell ${i + 1}: ${value}`);
-        }
-
-        if (value === 0) continue;
-
-        board[i] = 0;
-        const valid = getCandidates(board, i).includes(value);
-        board[i] = value;
-
-        if (!valid) {
-            throw new Error(
-                `Contradictory scanned digit ${value} at row ` +
-                `${Math.floor(i / 9) + 1}, column ${(i % 9) + 1}`
-            );
-        }
-    }
-}
+const DELAYS = {
+    cellDelayMs: 700,
+    clickToTypeDelayMs: 100,
+    keyPressDelayMs: 80
+};
 
 // ---------- ICE DETECTION ----------
 
@@ -268,7 +72,6 @@ function rgbToHsl(r, g, b) {
 
     return { h, s, l };
 }
-
 
 function isDarkBlue(r, g, b) {
     return (
@@ -420,7 +223,6 @@ function isIceColor(r, g, b) {
     );
 }
 
-
 async function detectIce(bounds) {
     const { data, info } = await sharp(CROP_FILE)
         .removeAlpha()
@@ -433,15 +235,19 @@ async function detectIce(bounds) {
         throw new Error("Expected an RGB screenshot.");
     }
 
-    const cellWidth = width / 9;
-    const cellHeight = height / 9;
+    const lumAt = (px, py) => {
+        const offset = (py * width + px) * channels;
+        return (
+            0.299 * data[offset] +
+            0.587 * data[offset + 1] +
+            0.114 * data[offset + 2]
+        );
+    };
+
     const ice = [];
 
     for (let row = 0; row < 9; row++) {
         for (let col = 0; col < 9; col++) {
-            // Ignore borders and sample the interior of each cell.
-            // Sample only the central 50% of each cell.
-            // Sample the entire cell for ice detection.
             const colLeft = col === 0
                 ? bounds.left
                 : (bounds.xCenters[col - 1] + bounds.xCenters[col]) / 2;
@@ -458,57 +264,98 @@ async function detectIce(bounds) {
                 ? bounds.bottom
                 : (bounds.yCenters[row] + bounds.yCenters[row + 1]) / 2;
 
-            const xStart = Math.floor(colLeft);
-            const xEnd = Math.ceil(colRight);
-            const yStart = Math.floor(rowTop);
-            const yEnd = Math.ceil(rowBottom);
+            const cellWidth = colRight - colLeft;
+            const cellHeight = rowBottom - rowTop;
+            const padX = cellWidth * ICE_CELL_INSET_FRACTION;
+            const padY = cellHeight * ICE_CELL_INSET_FRACTION;
+
+            // Flanking offset scales with cell size so it spans past thin cracks.
+            const radius = Math.max(
+                2,
+                Math.round(Math.min(cellWidth, cellHeight) * 0.05)
+            );
+
+            const xStart = Math.max(radius, Math.floor(colLeft + padX));
+            const xEnd = Math.min(width - radius, Math.ceil(colRight - padX));
+            const yStart = Math.max(radius, Math.floor(rowTop + padY));
+            const yEnd = Math.min(height - radius, Math.ceil(rowBottom - padY));
 
             let sampleCount = 0;
             let iceColorCount = 0;
-            let luminanceSum = 0;
-            let darkPixelCount = 0;
+            let lumSum = 0;
+            let blueSum = 0;
+            let crackPixelCount = 0;
+            let edgePixelCount = 0;
 
-            for (let y = yStart; y < yEnd; y += 2) {
-                for (let x = xStart; x < xEnd; x += 2) {
+            for (let y = yStart; y < yEnd; y++) {
+                for (let x = xStart; x < xEnd; x++) {
                     const offset = (y * width + x) * channels;
-
                     const r = data[offset];
                     const g = data[offset + 1];
                     const b = data[offset + 2];
 
-                    const luminance =
-                        b;
+                    const centerL = 0.299 * r + 0.587 * g + 0.114 * b;
 
                     sampleCount++;
-                    luminanceSum += luminance;
-
-                    if (luminance < 90) darkPixelCount++;
+                    lumSum += centerL;
+                    blueSum += b;
 
                     if (isIceColor(r, g, b)) {
                         iceColorCount++;
                     }
+
+                    // 1D Laplacian cancels linear lighting gradients and spikes on dark cracks.
+                    const dipH =
+                        (lumAt(x - radius, y) + lumAt(x + radius, y)) * 0.5 -
+                        centerL;
+                    const dipV =
+                        (lumAt(x, y - radius) + lumAt(x, y + radius)) * 0.5 -
+                        centerL;
+
+                    if (Math.max(dipH, dipV) >= ICE_CRACK_DIP_THRESHOLD) {
+                        crackPixelCount++;
+                    }
+
+                    const edgeMag = Math.max(
+                        Math.abs(centerL - lumAt(x - 1, y)),
+                        Math.abs(centerL - lumAt(x, y - 1))
+                    );
+
+                    if (edgeMag >= ICE_EDGE_DIFF_THRESHOLD) {
+                        edgePixelCount++;
+                    }
                 }
             }
 
-            const iceFraction = iceColorCount / Math.max(sampleCount, 1);
+            if (sampleCount === 0) continue;
 
-            if (iceFraction < ICE_MIN_PIXEL_FRACTION) {
-                continue;
+            const iceFraction = iceColorCount / sampleCount;
+            if (iceFraction < ICE_MIN_PIXEL_FRACTION) continue;
+
+            const crackFraction = crackPixelCount / sampleCount;
+            const edgeFraction = edgePixelCount / sampleCount;
+            const meanLuminance = lumSum / sampleCount;
+            const meanBlue = blueSum / sampleCount;
+
+            let health;
+            if (crackFraction <= ICE_HP_3_MAX_CRACK) {
+                health = 3;
+            } else if (crackFraction <= ICE_HP_2_MAX_CRACK) {
+                health = 2;
+            } else {
+                health = 1;
             }
-
-            // Darkness is measured across the whole cell interior.
-            // This captures dark cracks as well as the ice surface.
-            const meanLuminance = luminanceSum / Math.max(sampleCount, 1);
-            const darkFraction = darkPixelCount / Math.max(sampleCount, 1);
 
             ice.push({
                 index: row * 9 + col,
                 row,
                 col,
                 meanLuminance,
-                darkFraction,
+                meanBlue,
+                crackFraction,
+                edgeFraction,
                 iceFraction,
-                health: null
+                health
             });
         }
     }
@@ -520,58 +367,36 @@ async function detectIce(bounds) {
         return ice;
     }
 
-    // Relative brightness classification:
-    // brighter detected ice -> 3 HP
-    // middle brightness -> 2 HP
-    // darker detected ice -> 1 HP
-    //
-    // This is an initial heuristic. It assumes cracks darken the tile.
-    const brightness = ice
-        .map(block => block.meanLuminance)
-        .sort((a, b) => a - b);
-
-    const percentile = p =>
-        brightness[Math.min(
-            brightness.length - 1,
-            Math.floor((brightness.length - 1) * p)
-        )];
-
-    const lowCut = percentile(1 / 3);
-    const highCut = percentile(2 / 3);
-
-    const ICE_HP_1_MAX_BRIGHTNESS = 231;
-    const ICE_HP_2_MAX_BRIGHTNESS = 232;
-
-    // Static thresholds based on the current screenshot measurements.
-
-
-
-    for (const block of ice) {
-        // console.log(block.meanLuminance);
-        // if (block.meanLuminance <= ICE_HP_1_MAX_BRIGHTNESS) {
-        //     block.health = 1;
-        // } else if (block.meanLuminance <= ICE_HP_2_MAX_BRIGHTNESS) {
-        //     block.health = 2;
-        // } else {
-        block.health = 4;
-        // }
-    }
-
-    console.log("\nDetected ice blocks:");
-
+    console.log("\nDetected ice blocks (by board position):");
     for (const block of ice) {
         console.log(
-            `R${block.row + 1}C${block.col + 1}: ` +
-            `${block.health} HP, ` +
-            `brightness=${block.meanLuminance.toFixed(1)}, ` +
-            `dark=${(block.darkFraction * 100).toFixed(1)}%, ` +
-            `ice pixels=${(block.iceFraction * 100).toFixed(1)}%`
+            `C${block.col + 1}R${block.row + 1}: ` +
+            `${block.health} HP | ` +
+            `crack=${(block.crackFraction * 100).toFixed(2)}% | ` +
+            `edge=${(block.edgeFraction * 100).toFixed(2)}% | ` +
+            `meanL=${block.meanLuminance.toFixed(1)} | ` +
+            `meanB=${block.meanBlue.toFixed(1)} | ` +
+            `ice=${(block.iceFraction * 100).toFixed(1)}%`
         );
     }
 
+    const sorted = [...ice].sort((a, b) => a.crackFraction - b.crackFraction);
+    console.log("\nSorted by crack% (for threshold tuning):");
     console.log(
-        `Detected ${ice.length} ice blocks. ` +
-        `Brightness cutoffs: ${lowCut.toFixed(1)}, ${highCut.toFixed(1)}`
+        sorted
+            .map(
+                b =>
+                    `C${b.col + 1}R${b.row + 1}(${b.health}HP)=` +
+                    `${(b.crackFraction * 100).toFixed(2)}%`
+            )
+            .join(" | ")
+    );
+
+    console.log(
+        `\nDetected ${ice.length} ice blocks. Active cutoffs: ` +
+        `3HP <= ${(ICE_HP_3_MAX_CRACK * 100).toFixed(1)}%, ` +
+        `2HP <= ${(ICE_HP_2_MAX_CRACK * 100).toFixed(1)}%, ` +
+        `1HP > ${(ICE_HP_2_MAX_CRACK * 100).toFixed(1)}%`
     );
 
     return ice;
@@ -585,8 +410,10 @@ function getAffectedIce(moveIndex, ice, healthByIndex) {
     const affected = [];
 
     for (const block of ice) {
-        if ((block.row === row || block.col === col) &&
-            healthByIndex[block.index] > 0) {
+        if (
+            (block.row === row || block.col === col) &&
+            healthByIndex[block.index] > 0
+        ) {
             affected.push(block);
         }
     }
@@ -617,10 +444,21 @@ function planIceMoves(original, solution, ice, maxMoves) {
     const plan = [];
 
     for (let moveNumber = 0; moveNumber < maxMoves; moveNumber++) {
+        const remainingIceCount = ice.reduce(
+            (count, block) => count + (healthByIndex[block.index] > 0 ? 1 : 0),
+            0
+        );
+
+        if (remainingIceCount === 0) break;
+
         let bestMove = null;
         let bestScore = -Infinity;
 
         for (const move of remainingMoves) {
+            // Never pick a cell that still has ice on it.
+            // Once earlier moves lower its HP to 0, it becomes eligible.
+            if (healthByIndex[move.index] > 0) continue;
+
             const affected = getAffectedIce(
                 move.index,
                 ice,
@@ -629,18 +467,26 @@ function planIceMoves(original, solution, ice, maxMoves) {
 
             let damage = 0;
             let destroyed = 0;
+            let hpSum = 0;
 
             for (const block of affected) {
+                const hp = healthByIndex[block.index];
                 damage++;
+                hpSum += hp;
 
-                if (healthByIndex[block.index] === 1) {
+                if (hp === 1) {
                     destroyed++;
                 }
             }
 
-            // Prefer moves that destroy ice immediately, then moves
-            // that hit the greatest number of remaining ice blocks.
-            const score = destroyed * 100 + damage;
+            if (damage === 0) continue;
+
+            // Strict priority:
+            // 1. Most living ice blocks hit per move (minimizes total moves
+            //    and avoids wasting turns on isolated 1-HP blocks)
+            // 2. Highest combined HP among hit blocks (chips thick ice early)
+            // 3. Immediate destroys (opens newly playable cells)
+            const score = damage * 10000 + hpSum * 100 + destroyed;
 
             if (score > bestScore) {
                 bestScore = score;
@@ -655,13 +501,21 @@ function planIceMoves(original, solution, ice, maxMoves) {
             }
         }
 
-        if (!bestMove || bestScore <= 0) break;
+        if (!bestMove) break;
 
-        // Simulate the chosen move so the next recommendation adapts
-        // to the ice already damaged by earlier moves.
-        for (const index of bestMove.affected) {
-            healthByIndex[index] = Math.max(0, healthByIndex[index] - 1);
-        }
+        // Simulate the chosen move and record exact HP transitions for logging.
+        bestMove.impacts = bestMove.affected.map(index => {
+            const before = healthByIndex[index];
+            const after = Math.max(0, before - 1);
+            healthByIndex[index] = after;
+
+            return {
+                row: Math.floor(index / 9),
+                col: index % 9,
+                before,
+                after
+            };
+        });
 
         const chosenIndex = remainingMoves.findIndex(
             move => move.index === bestMove.index
@@ -671,7 +525,325 @@ function planIceMoves(original, solution, ice, maxMoves) {
         plan.push(bestMove);
     }
 
+    const iceLeft = ice.filter(block => healthByIndex[block.index] > 0).length;
+    if (iceLeft > 0) {
+        if (plan.length >= maxMoves) {
+            console.warn(
+                `Warning: reached MAX_MOVES (${maxMoves}) with ${iceLeft} ice block(s) still remaining.`
+            );
+        } else {
+            console.warn(
+                `Warning: no unblocked empty cell can hit the remaining ${iceLeft} ice block(s).`
+            );
+        }
+    }
+
     return { plan, healthByIndex };
+}
+
+function isSafeAfterMove(
+    targetBlocks,
+    healthByIndex,
+    usedSet,
+    moveIndex,
+    candidateCells
+) {
+    const mRow = Math.floor(moveIndex / 9);
+    const mCol = moveIndex % 9;
+    const projectedHp = new Map();
+
+    for (const block of targetBlocks) {
+        const hitsBlock = block.row === mRow || block.col === mCol;
+        const nextHp = healthByIndex[block.index] - (hitsBlock ? 1 : 0);
+
+        // Do not destroy any target block before the finishing move.
+        if (nextHp < 1) return false;
+
+        projectedHp.set(block.index, nextHp);
+    }
+
+    // Ensure every target block still needing setup hits has enough
+    // unused cells left that won't break another 1-HP target block.
+    for (const block of targetBlocks) {
+        const need = projectedHp.get(block.index) - 1;
+        if (need <= 0) continue;
+
+        let safeCount = 0;
+
+        for (const cell of candidateCells) {
+            if (cell === moveIndex || usedSet.has(cell)) continue;
+
+            const cRow = Math.floor(cell / 9);
+            const cCol = cell % 9;
+            if (cRow !== block.row && cCol !== block.col) continue;
+
+            const breaksOther = targetBlocks.some(
+                other =>
+                    (other.row === cRow || other.col === cCol) &&
+                    projectedHp.get(other.index) <= 1
+            );
+
+            if (!breaksOther) safeCount++;
+        }
+
+        if (safeCount < need) return false;
+    }
+
+    return true;
+}
+
+function planSetupForTarget(
+    targetCell,
+    targetBlocks,
+    original,
+    solution,
+    ice,
+    maxSetupMoves
+) {
+    if (maxSetupMoves < 0) return null;
+
+    const targetSet = new Set(targetBlocks.map(block => block.index));
+    const blocked = new Set(ice.map(block => block.index));
+
+    const healthByIndex = new Array(81).fill(0);
+    for (const block of ice) {
+        healthByIndex[block.index] = block.health;
+    }
+
+    // Only empty, unblocked cells (other than targetCell) that hit at
+    // least one of the 4 target blocks are useful setup moves.
+    const candidateCells = [];
+    for (let i = 0; i < 81; i++) {
+        if (original[i] !== 0 || blocked.has(i) || i === targetCell) continue;
+
+        const r = Math.floor(i / 9);
+        const c = i % 9;
+
+        if (targetBlocks.some(block => block.row === r || block.col === c)) {
+            candidateCells.push(i);
+        }
+    }
+
+    const usedSet = new Set();
+    const setupMoves = [];
+    let totalNonTargetDestroyed = 0;
+
+    while (targetBlocks.some(block => healthByIndex[block.index] > 1)) {
+        if (setupMoves.length >= maxSetupMoves) return null;
+
+        let bestCell = -1;
+        let bestScore = -Infinity;
+
+        for (const cell of candidateCells) {
+            if (usedSet.has(cell)) continue;
+            if (
+                !isSafeAfterMove(
+                    targetBlocks,
+                    healthByIndex,
+                    usedSet,
+                    cell,
+                    candidateCells
+                )
+            ) {
+                continue;
+            }
+
+            const hitIce = getAffectedIce(cell, ice, healthByIndex);
+            let targetHits = 0;
+            let nonTargetDamaged = 0;
+            let nonTargetDestroyed = 0;
+
+            for (const block of hitIce) {
+                if (targetSet.has(block.index)) {
+                    targetHits++;
+                } else {
+                    nonTargetDamaged++;
+                    if (healthByIndex[block.index] === 1) {
+                        nonTargetDestroyed++;
+                    }
+                }
+            }
+
+            // Maximize progress on the 4 target blocks while minimizing
+            // collateral breaks on other ice blocks.
+            const score =
+                targetHits * 100 -
+                nonTargetDestroyed * 50 -
+                nonTargetDamaged * 2;
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestCell = cell;
+            }
+        }
+
+        if (bestCell === -1) return null;
+
+        const hitIce = getAffectedIce(bestCell, ice, healthByIndex);
+        let destroyed = 0;
+
+        const impacts = hitIce.map(block => {
+            const before = healthByIndex[block.index];
+            const after = Math.max(0, before - 1);
+
+            if (before === 1) {
+                destroyed++;
+                if (!targetSet.has(block.index)) {
+                    totalNonTargetDestroyed++;
+                }
+            }
+
+            healthByIndex[block.index] = after;
+
+            return {
+                row: block.row,
+                col: block.col,
+                before,
+                after
+            };
+        });
+
+        usedSet.add(bestCell);
+        setupMoves.push({
+            index: bestCell,
+            row: Math.floor(bestCell / 9),
+            col: bestCell % 9,
+            digit: solution[bestCell],
+            damage: hitIce.length,
+            destroyed,
+            affected: hitIce.map(block => block.index),
+            impacts,
+            isFinish: false
+        });
+    }
+
+    const finishHits = getAffectedIce(targetCell, ice, healthByIndex);
+    let finishDestroyed = 0;
+
+    const finishImpacts = finishHits.map(block => {
+        const before = healthByIndex[block.index];
+        const after = Math.max(0, before - 1);
+
+        if (before === 1) finishDestroyed++;
+        healthByIndex[block.index] = after;
+
+        return {
+            row: block.row,
+            col: block.col,
+            before,
+            after
+        };
+    });
+
+    if (finishDestroyed < 4) return null;
+
+    const finishMove = {
+        index: targetCell,
+        row: Math.floor(targetCell / 9),
+        col: targetCell % 9,
+        digit: solution[targetCell],
+        damage: finishHits.length,
+        destroyed: finishDestroyed,
+        affected: finishHits.map(block => block.index),
+        impacts: finishImpacts,
+        isFinish: true
+    };
+
+    return {
+        plan: [...setupMoves, finishMove],
+        targetMove: finishMove,
+        targetBlocks,
+        healthByIndex,
+        nonTargetDestroyed: totalNonTargetDestroyed,
+        totalMoves: setupMoves.length + 1
+    };
+}
+
+function getFourBlockCombinations(hits) {
+    const combos = [];
+
+    for (let a = 0; a < hits.length - 3; a++) {
+        for (let b = a + 1; b < hits.length - 2; b++) {
+            for (let c = b + 1; c < hits.length - 1; c++) {
+                for (let d = c + 1; d < hits.length; d++) {
+                    combos.push([hits[a], hits[b], hits[c], hits[d]]);
+                }
+            }
+        }
+    }
+
+    combos.sort((left, right) => {
+        const leftSum = left.reduce((sum, blk) => sum + blk.health, 0);
+        const rightSum = right.reduce((sum, blk) => sum + blk.health, 0);
+        return leftSum - rightSum;
+    });
+
+    return combos;
+}
+
+function planQuadBreakMoves(original, solution, ice, maxMoves) {
+    if (ice.length < 4) {
+        throw new Error(
+            `Cannot break 4 ice blocks in one move: only ${ice.length} ice block(s) detected.`
+        );
+    }
+
+    const blocked = new Set(ice.map(block => block.index));
+    let bestResult = null;
+
+    for (let targetCell = 0; targetCell < 81; targetCell++) {
+        if (original[targetCell] !== 0 || blocked.has(targetCell)) continue;
+
+        const tRow = Math.floor(targetCell / 9);
+        const tCol = targetCell % 9;
+        const hits = ice.filter(
+            block => block.row === tRow || block.col === tCol
+        );
+
+        if (hits.length < 4) continue;
+
+        for (const targetBlocks of getFourBlockCombinations(hits)) {
+            const candidate = planSetupForTarget(
+                targetCell,
+                targetBlocks,
+                original,
+                solution,
+                ice,
+                maxMoves - 1
+            );
+
+            if (!candidate) continue;
+
+            if (!bestResult) {
+                bestResult = candidate;
+                continue;
+            }
+
+            const isBetter =
+                candidate.totalMoves < bestResult.totalMoves ||
+                (candidate.totalMoves === bestResult.totalMoves &&
+                    candidate.targetMove.destroyed === 4 &&
+                    bestResult.targetMove.destroyed !== 4) ||
+                (candidate.totalMoves === bestResult.totalMoves &&
+                    candidate.targetMove.destroyed ===
+                        bestResult.targetMove.destroyed &&
+                    candidate.nonTargetDestroyed <
+                        bestResult.nonTargetDestroyed);
+
+            if (isBetter) {
+                bestResult = candidate;
+            }
+        }
+    }
+
+    if (!bestResult) {
+        throw new Error(
+            "No valid move sequence found to break 4 ice blocks in a single move " +
+            `within MAX_MOVES (${maxMoves}).`
+        );
+    }
+
+    return bestResult;
 }
 
 // ---------- ENTER SELECTED MOVES ----------
@@ -682,96 +854,162 @@ async function enterMoves(moves, original, ice) {
         return;
     }
 
-    // Cells covered by ice are never valid click targets.
-    const blocked = new Set(ice.map(block => block.index));
-
-    // Track cells already filled during this run.
-    const filled = new Set();
-
-    if (!DRY_RUN && AUTO_ENTER_MOVES) {
-        robot.moveMouse(
-            Math.round(BOARD.left + BOARD.width / 2),
-            Math.round(BOARD.top + BOARD.height / 2)
-        );
-        robot.mouseClick();
-
-        console.log("Focus the game window. Starting in 3 seconds...");
-        await sleep(3000);
+    // Track live HP as moves are actually entered so cleared ice cells
+    // become playable while still-iced cells remain protected.
+    const healthByIndex = new Array(81).fill(0);
+    for (const block of ice) {
+        healthByIndex[block.index] = block.health;
     }
+
+    const filled = new Set();
+    const shouldType = !DRY_RUN && AUTO_ENTER_MOVES;
+    const watcher = shouldType ? createExitWatcher(STOP_KEY) : null;
+    const signal = watcher?.signal ?? null;
 
     let entered = 0;
 
-    for (const move of moves) {
-        // Never type into a cell that was originally covered in ice.
-        // It must be explicitly cleared and re-detected before it
-        // can be considered as a target.
-        if (blocked.has(move.index)) {
-            console.log(
-                `Skipping R${move.row + 1}C${move.col + 1}: ` +
-                "cell is covered by ice."
+    try {
+        if (shouldType) {
+            await focusBoard(
+                3000,
+                "Focus the game window. Starting in 3 seconds...",
+                signal
             );
-            continue;
         }
 
-        if (original[move.index] !== 0 || filled.has(move.index)) {
-            continue;
+        for (const move of moves) {
+            if (signal?.aborted) break;
+
+            if (healthByIndex[move.index] > 0) {
+                console.log(
+                    `Skipping C${move.col + 1}R${move.row + 1}: ` +
+                    `cell is still covered by ice (${healthByIndex[move.index]} HP).`
+                );
+                continue;
+            }
+
+            if (original[move.index] !== 0 || filled.has(move.index)) {
+                continue;
+            }
+
+            console.log(
+                `Move ${entered + 1}: place ${move.digit} at ` +
+                `C${move.col + 1}R${move.row + 1}`
+            );
+
+            if (shouldType) {
+                const typed = await typeDigitAtCell(
+                    move.row,
+                    move.col,
+                    move.digit,
+                    { ...DELAYS, signal }
+                );
+
+                if (typed) {
+                    filled.add(move.index);
+                    entered++;
+
+                    for (const block of getAffectedIce(move.index, ice, healthByIndex)) {
+                        healthByIndex[block.index] = Math.max(
+                            0,
+                            healthByIndex[block.index] - 1
+                        );
+                    }
+                } else if (!signal.aborted) {
+                    console.log(
+                        `Warning: typeDigitAtCell returned false at ` +
+                        `C${move.col + 1}R${move.row + 1}.`
+                    );
+                }
+
+                if (signal.aborted) break;
+            } else {
+                filled.add(move.index);
+                entered++;
+
+                for (const block of getAffectedIce(move.index, ice, healthByIndex)) {
+                    healthByIndex[block.index] = Math.max(
+                        0,
+                        healthByIndex[block.index] - 1
+                    );
+                }
+            }
         }
-
-        const x = Math.round(
-            BOARD.left +
-            move.col * (BOARD.width / 9) +
-            BOARD.width / 18
-        );
-
-        const y = Math.round(
-            BOARD.top +
-            move.row * (BOARD.height / 9) +
-            BOARD.height / 18
-        );
-
-        console.log(
-            `Move ${entered + 1}: place ${move.digit} at ` +
-            `R${move.row + 1}C${move.col + 1}`
-        );
-
-        if (!DRY_RUN && AUTO_ENTER_MOVES) {
-            robot.moveMouse(x, y);
-            robot.mouseClick();
-
-            await sleep(CLICK_TO_TYPE_DELAY_MS);
-
-            robot.keyToggle(String(move.digit), "down");
-            await sleep(KEY_PRESS_DELAY_MS);
-            robot.keyToggle(String(move.digit), "up");
-
-            await sleep(CELL_DELAY_MS);
-        }
-
-        filled.add(move.index);
-        entered++;
+    } finally {
+        watcher?.stop();
     }
 
-    console.log(`Entered ${entered} digits.`);
+    console.log(
+        signal?.aborted
+            ? `Stopped early after entering ${entered} digits.`
+            : `Entered ${entered} digits.`
+    );
+}
+
+// ---------- STARTUP PROMPT ----------
+
+async function promptIceMode() {
+    const rl = readline.createInterface({
+        input: process.stdin,
+        output: process.stdout
+    });
+
+    const ask = question =>
+        new Promise(resolve => {
+            rl.question(question, answer => resolve(answer.trim().toLowerCase()));
+        });
+
+    try {
+        const mode = await ask(
+            "Ice mode? [Enter = normal, n = solve only, a = achievement]: "
+        );
+
+        if (mode === "a") {
+            const sub = await ask(
+                "\nAchievement sequence:\n" +
+                "  4 = Break 4 ice blocks in a single move\n" +
+                "Choose [4]: "
+            );
+
+            if (sub !== "4") {
+                throw new Error("Invalid achievement option. Use 4.");
+            }
+
+            console.log("Mode: achievement — break 4 ice blocks in a single move");
+            return "a4";
+        }
+
+        if (!["", "n"].includes(mode)) {
+            throw new Error("Invalid option. Use n, a, or press Enter.");
+        }
+
+        console.log(
+            mode === "n"
+                ? "Mode: solve only (no automatic input)"
+                : "Mode: normal (maximize ice damage)"
+        );
+
+        return mode;
+    } finally {
+        rl.close();
+    }
 }
 
 // ---------- MAIN ----------
 
 async function main() {
-    // Capture the original colored board before opening Chrome.
-    await captureBoard();
+    const mode = await promptIceMode();
 
-    // Build a separate grayscale/contrast image for digit scanning.
-    await createContrastImage();
+    await captureBoard(CROP_FILE);
+    await createContrastImage({
+        inputFile: CROP_FILE,
+        outputFile: CONTRAST_FILE,
+        multiplier: CONTRAST_MULTIPLIER,
+        offset: CONTRAST_OFFSET
+    });
 
-    // Detect ice from the original color image.
     const bounds = await detectBoardBounds();
     const ice = await detectIce(bounds);
-
-    if (ice.length === 0) {
-        throw new Error("No ice blocks detected.");
-    }
-
-
 
     if (ice.length === 0) {
         throw new Error(
@@ -780,43 +1018,25 @@ async function main() {
         );
     }
 
-    let original;
-    let solution;
-
-    const browser = await chromium.launch({
-        headless: false,
-        channel: "chrome"
-    });
-
-    try {
-        const context = await browser.newContext({
-            ignoreHTTPSErrors: true
-        });
-
-        const page = await context.newPage();
-
-        await page.goto(SUDOKU_URL, {
-            waitUntil: "domcontentloaded"
-        });
-
-        // Use the site's file upload UI, then scan the contrast image
-        // from within the site's browser context.
-        const [fileChooser] = await Promise.all([
-            page.waitForEvent("filechooser"),
-            page.locator("#uploadBtn").click()
-        ]);
-
-        await fileChooser.setFiles(CONTRAST_FILE);
-        await page.waitForTimeout(1000);
-
-        original = await scanBoard(page);
-    } finally {
-        await browser.close();
+    if (mode === "a4" && ice.length < 4) {
+        throw new Error(
+            `Cannot break 4 ice blocks in one move: only ${ice.length} ice block(s) detected.`
+        );
     }
+
+    const original = await withSudokuPage(
+        SUDOKU_URL,
+        CONTRAST_FILE,
+        page => scanBoard(page, CONTRAST_FILE, SCAN_PATH, {
+            treatOAsZero: true,
+            logGrid: true
+        }),
+        { uploadWaitMs: 1000 }
+    );
 
     validateGivens(original);
 
-    solution = [...original];
+    const solution = [...original];
 
     if (!solve(solution)) {
         throw new Error(
@@ -824,20 +1044,29 @@ async function main() {
         );
     }
 
-    console.log("\nSolved Sudoku:");
+    printBoard(solution, "Solved Sudoku:");
 
-    for (let row = 0; row < 9; row++) {
-        console.log(solution.slice(row * 9, row * 9 + 9).join(" "));
+    const result = mode === "a4"
+        ? planQuadBreakMoves(original, solution, ice, MAX_MOVES)
+        : planIceMoves(original, solution, ice, MAX_MOVES);
+
+    const { plan, healthByIndex } = result;
+
+    if (mode === "a4") {
+        const targets = result.targetBlocks
+            .map(b => `C${b.col + 1}R${b.row + 1}(${b.health}HP)`)
+            .join(", ");
+        console.log(
+            `\nQuad-break target: C${result.targetMove.col + 1}R${result.targetMove.row + 1} ` +
+            `(destroys ${result.targetMove.destroyed} block(s); targets: ${targets})`
+        );
     }
 
-    const { plan, healthByIndex } = planIceMoves(
-        original,
-        solution,
-        ice,
-        MAX_MOVES
+    console.log(
+        mode === "a4"
+            ? "\nPlanned quad-break move sequence:"
+            : "\nRecommended ice-breaking moves:"
     );
-
-    console.log("\nRecommended ice-breaking moves:");
 
     if (plan.length === 0) {
         console.log("No remaining ice can be hit from an empty cell.");
@@ -846,12 +1075,18 @@ async function main() {
 
     for (let i = 0; i < plan.length; i++) {
         const move = plan[i];
+        const tag = move.isFinish ? " [QUAD BREAK]" : "";
+        const impactText = move.impacts
+            ? " -> " + move.impacts
+                  .map(i => `C${i.col + 1}R${i.row + 1}: ${i.before}->${i.after}`)
+                  .join(", ")
+            : "";
 
         console.log(
             `${i + 1}. Place ${move.digit} at ` +
-            `row ${move.row + 1}, column ${move.col + 1}; ` +
+            `column ${move.col + 1}, row ${move.row + 1}; ` +
             `hits ${move.damage} ice block(s), ` +
-            `destroys ${move.destroyed} immediately.`
+            `destroys ${move.destroyed} immediately.${tag}${impactText}`
         );
     }
 
@@ -861,19 +1096,32 @@ async function main() {
         const remaining = healthByIndex[block.index];
 
         console.log(
-            `R${block.row + 1}C${block.col + 1}: ` +
+            `C${block.col + 1}R${block.row + 1}: ` +
             `${block.health} -> ${remaining} HP`
         );
     }
 
-    if (AUTO_ENTER_MOVES) {
-        console.log("\nChrome is closed. Preparing to enter planned moves...");
-        await enterMoves(plan, original, ice);
-    } else {
+    if (mode === "n") {
+        console.log("\nSolve-only mode selected. No numbers were entered.");
+        return;
+    }
+
+    if (!AUTO_ENTER_MOVES) {
         console.log(
             "\nAUTO_ENTER_MOVES is false. No numbers were entered."
         );
+        return;
     }
+
+    const shouldEnter = await promptShouldEnter();
+
+    if (!shouldEnter) {
+        console.log("Skipped automatic entry. No numbers were entered.");
+        return;
+    }
+
+    console.log("\nChrome is closed. Preparing to enter planned moves...");
+    await enterMoves(plan, original, ice);
 }
 
 main().catch(error => {

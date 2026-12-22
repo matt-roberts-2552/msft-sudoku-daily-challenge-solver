@@ -1,9 +1,9 @@
 module.exports = {
     BOARD: {
-        left: 80,
-        top: 248,
-        width: 660,
-        height: 660
+        left: 32,
+        top: 280,
+        width: 507,
+        height: 506
     }
 };
 //board coordinates in pixels
