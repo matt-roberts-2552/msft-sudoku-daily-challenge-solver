@@ -333,13 +333,14 @@ async function solveIrregularOnce() {
 
     let original;
     let solution;
+    let mask;
 
     await withSudokuPage(SUDOKU_URL, CROP_FILE, async page => {
         original = await scanBoard(page, CROP_FILE, SCAN_PATH, {
             logGrid: true
         });
 
-        const mask = await detectIrregularMask();
+        mask = await detectIrregularMask();
 
         const websiteSolution = await applyMaskAndSolve(page, original, mask);
         const localSolution = [...original];
@@ -363,7 +364,11 @@ async function solveIrregularOnce() {
         printBoard(solution, "Verified solved grid:");
     });
 
-    return { original, solution };
+    return { original, solution, mask };
+}
+
+async function solveIrregularPuzzle() {
+    return solveIrregularOnce();
 }
 
 async function main() {
@@ -382,7 +387,14 @@ async function main() {
     });
 }
 
-main().catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-});
+if (require.main === module) {
+    main().catch(error => {
+        console.error(error);
+        process.exitCode = 1;
+    });
+}
+
+module.exports = {
+    DELAYS,
+    solveIrregularPuzzle
+};

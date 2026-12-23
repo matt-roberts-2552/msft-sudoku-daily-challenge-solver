@@ -5,11 +5,13 @@ const { captureBoard, createContrastImage } = require("./lib/image");
 const { withSudokuPage, scanBoard } = require("./lib/browser");
 const { solve, validateGivens, printBoard } = require("./lib/solver");
 const {
+    sleep,
     promptShouldEnter,
     createExitWatcher,
     focusBoard,
     typeDigitAtCell
 } = require("./lib/input");
+const { assertGameWindowOpen } = require("./lib/screen");
 
 const DRY_RUN = false;
 const MAX_MOVES = 30;
@@ -848,10 +850,17 @@ function planQuadBreakMoves(original, solution, ice, maxMoves) {
 
 // ---------- ENTER SELECTED MOVES ----------
 
-async function enterMoves(moves, original, ice) {
+async function enterMoves(moves, original, ice, options = {}) {
+    const {
+        signal: externalSignal = null,
+        focusDelayMs = 3000,
+        focusMessage = `Focus the game window. Starting in ${focusDelayMs / 1000} seconds...`,
+        delays = DELAYS
+    } = options;
+
     if (!moves.length) {
         console.log("No useful ice-breaking moves were found.");
-        return;
+        return { entered: 0, aborted: Boolean(externalSignal?.aborted) };
     }
 
     // Track live HP as moves are actually entered so cleared ice cells
@@ -863,18 +872,16 @@ async function enterMoves(moves, original, ice) {
 
     const filled = new Set();
     const shouldType = !DRY_RUN && AUTO_ENTER_MOVES;
-    const watcher = shouldType ? createExitWatcher(STOP_KEY) : null;
-    const signal = watcher?.signal ?? null;
+    // Reuse daily-challenge.js Escape watcher when an external signal is supplied so
+    // two raw-mode listeners do not compete on process.stdin.
+    const watcher = shouldType && !externalSignal ? createExitWatcher(STOP_KEY) : null;
+    const signal = externalSignal || watcher?.signal || null;
 
     let entered = 0;
 
     try {
-        if (shouldType) {
-            await focusBoard(
-                3000,
-                "Focus the game window. Starting in 3 seconds...",
-                signal
-            );
+        if (shouldType && !signal?.aborted) {
+            await focusBoard(focusDelayMs, focusMessage, signal);
         }
 
         for (const move of moves) {
@@ -902,7 +909,7 @@ async function enterMoves(moves, original, ice) {
                     move.row,
                     move.col,
                     move.digit,
-                    { ...DELAYS, signal }
+                    { ...delays, signal }
                 );
 
                 if (typed) {
@@ -915,14 +922,14 @@ async function enterMoves(moves, original, ice) {
                             healthByIndex[block.index] - 1
                         );
                     }
-                } else if (!signal.aborted) {
+                } else if (!signal?.aborted) {
                     console.log(
                         `Warning: typeDigitAtCell returned false at ` +
                         `C${move.col + 1}R${move.row + 1}.`
                     );
                 }
 
-                if (signal.aborted) break;
+                if (signal?.aborted) break;
             } else {
                 filled.add(move.index);
                 entered++;
@@ -944,6 +951,8 @@ async function enterMoves(moves, original, ice) {
             ? `Stopped early after entering ${entered} digits.`
             : `Entered ${entered} digits.`
     );
+
+    return { entered, aborted: Boolean(signal?.aborted) };
 }
 
 // ---------- STARTUP PROMPT ----------
@@ -997,9 +1006,7 @@ async function promptIceMode() {
 
 // ---------- MAIN ----------
 
-async function main() {
-    const mode = await promptIceMode();
-
+async function solveAndPlanIce(mode) {
     await captureBoard(CROP_FILE);
     await createContrastImage({
         inputFile: CROP_FILE,
@@ -1068,37 +1075,78 @@ async function main() {
             : "\nRecommended ice-breaking moves:"
     );
 
+    if (plan.length > 0) {
+        for (let i = 0; i < plan.length; i++) {
+            const move = plan[i];
+            const tag = move.isFinish ? " [QUAD BREAK]" : "";
+            const impactText = move.impacts
+                ? " -> " + move.impacts
+                      .map(impact => `C${impact.col + 1}R${impact.row + 1}: ${impact.before}->${impact.after}`)
+                      .join(", ")
+                : "";
+
+            console.log(
+                `${i + 1}. Place ${move.digit} at ` +
+                `column ${move.col + 1}, row ${move.row + 1}; ` +
+                `hits ${move.damage} ice block(s), ` +
+                `destroys ${move.destroyed} immediately.${tag}${impactText}`
+            );
+        }
+
+        console.log("\nEstimated ice remaining after planned moves:");
+
+        for (const block of ice) {
+            const remaining = healthByIndex[block.index];
+
+            console.log(
+                `C${block.col + 1}R${block.row + 1}: ` +
+                `${block.health} -> ${remaining} HP`
+            );
+        }
+    }
+
+    return { original, solution, ice, result, plan };
+}
+
+async function runDailyIceBreaker({ signal = null, calibration = null, timing = null } = {}) {
+    if (signal?.aborted) return { aborted: true };
+
+    const { original, ice, plan } = await solveAndPlanIce("");
+    if (signal?.aborted) return { aborted: true };
+
+    if (plan.length === 0) {
+        throw new Error("No remaining ice can be hit from an empty cell.");
+    }
+
+    if (!AUTO_ENTER_MOVES) {
+        throw new Error("AUTO_ENTER_MOVES is false in ice.js; cannot enter Daily Challenge moves.");
+    }
+
+    console.log("\nChrome is closed. Preparing to enter Daily Ice Breaker moves...");
+    await sleep(timing?.afterBrowserCloseMs ?? 300, signal);
+    if (signal?.aborted) return { aborted: true };
+
+    if (calibration) {
+        await assertGameWindowOpen(calibration);
+    }
+
+    const entry = await enterMoves(plan, original, ice, {
+        signal,
+        focusDelayMs: 600,
+        focusMessage: "Preparing to enter Ice Breaker moves...",
+        delays: DELAYS
+    });
+
+    return { aborted: Boolean(entry?.aborted || signal?.aborted) };
+}
+
+async function main() {
+    const mode = await promptIceMode();
+    const { original, ice, plan } = await solveAndPlanIce(mode);
+
     if (plan.length === 0) {
         console.log("No remaining ice can be hit from an empty cell.");
         return;
-    }
-
-    for (let i = 0; i < plan.length; i++) {
-        const move = plan[i];
-        const tag = move.isFinish ? " [QUAD BREAK]" : "";
-        const impactText = move.impacts
-            ? " -> " + move.impacts
-                  .map(i => `C${i.col + 1}R${i.row + 1}: ${i.before}->${i.after}`)
-                  .join(", ")
-            : "";
-
-        console.log(
-            `${i + 1}. Place ${move.digit} at ` +
-            `column ${move.col + 1}, row ${move.row + 1}; ` +
-            `hits ${move.damage} ice block(s), ` +
-            `destroys ${move.destroyed} immediately.${tag}${impactText}`
-        );
-    }
-
-    console.log("\nEstimated ice remaining after planned moves:");
-
-    for (const block of ice) {
-        const remaining = healthByIndex[block.index];
-
-        console.log(
-            `C${block.col + 1}R${block.row + 1}: ` +
-            `${block.health} -> ${remaining} HP`
-        );
     }
 
     if (mode === "n") {
@@ -1124,7 +1172,14 @@ async function main() {
     await enterMoves(plan, original, ice);
 }
 
-main().catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-});
+if (require.main === module) {
+    main().catch(error => {
+        console.error(error);
+        process.exitCode = 1;
+    });
+}
+
+module.exports = {
+    DELAYS,
+    runDailyIceBreaker
+};

@@ -1,0 +1,77 @@
+{
+  "calibratedAt": "2026-12-23T03:37:11.713Z",
+  "menuFrameRect": {
+    "left": 26,
+    "top": 149,
+    "width": 908,
+    "height": 543
+  },
+  "selectedDayTab": {
+    "left": 99,
+    "top": 102,
+    "width": 160,
+    "height": 44
+  },
+  "calendarTab": {
+    "left": 259,
+    "top": 102,
+    "width": 184,
+    "height": 44
+  },
+  "calendarGridRect": {
+    "left": 35,
+    "top": 236,
+    "width": 890,
+    "height": 400
+  },
+  "panels": {
+    "classic": {
+      "left": 37,
+      "top": 233,
+      "width": 280,
+      "height": 374
+    },
+    "irregular": {
+      "left": 340,
+      "top": 233,
+      "width": 280,
+      "height": 374
+    },
+    "ice": {
+      "left": 643,
+      "top": 233,
+      "width": 284,
+      "height": 374
+    }
+  },
+  "modeThresholds": {
+    "classicMinBoxToNonBoxRatio": 1.45,
+    "classicMinBoxThickRatio": 0.78,
+    "classicMaxNonBoxThickCount": 10,
+    "irregularMinNonBoxThickCount": 14,
+    "irregularMaxBoxThickRatio": 0.7,
+    "minPeakLineScore": 55
+  },
+  "timing": {
+    "startFocusDelayMs": 1500,
+    "afterFocusClickDelayMs": 300,
+    "menuClickMoveDelayMs": 50,
+    "menuClickHoldMs": 50,
+    "tabSwitchWaitMs": 600,
+    "dateClickWaitMs": 700,
+    "tabSwitchFallbackClickMs": 1500,
+    "tabSwitchTimeoutMs": 3500,
+    "afterDateToPanelDelayMs": 600,
+    "afterPanelClickDelayMs": 1000,
+    "panelLaunchSkipDelayMs": 350,
+    "panelLaunchSkipClicks": 2,
+    "panelLaunchSkipClickGapMs": 250,
+    "panelLaunchAnimWaitTimeoutMs": 2500,
+    "panelLaunchTimeoutMs": 12000,
+    "panelRetryAfterMs": 4000,
+    "afterPlayClickSkipDelayMs": 350,
+    "afterMenuReturnWaitMs": 700,
+    "menuPollMs": 350,
+    "menuTimeoutMs": 10000
+  }
+}
