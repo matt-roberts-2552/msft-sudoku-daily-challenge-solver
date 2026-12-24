@@ -28,8 +28,8 @@ The scripts capture your Sudoku board, preprocess the screenshot, upload it to a
 | Path | Description |
 |---|---|
 | `daily-challenge.js` | End-to-end Daily Challenge runner: focuses the game window, scans the Calendar tab, launches incomplete puzzles, detects live board mode, runs targeted entry for Classic/Irregular (or `runDailyIceBreaker` for Ice Breaker), and chains puzzles via **Play**. |
-| `calibrate-daily.js` | Maps the Daily Challenges menu frame, tabs, calendar grid, and mode panel coordinates into `daily-calibration.json`. |
-| `daily-calibration.json` | Saved Daily Challenges UI geometry, line-score mode thresholds, and menu/animation timing settings. |
+| `calibrate-daily.js` | Maps the Daily Challenges menu frame, tabs, calendar grid, and mode panel coordinates into `calibration-daily.json`. |
+| `calibration-daily.json` | Saved Daily Challenges UI geometry, line-score mode thresholds, and menu/animation timing settings. |
 | `classic.js` | Solves standard Sudoku daily challenges and achievement sequences. |
 | `irregular.js` | Solves irregular-region Sudoku daily challenges (exports region `mask` for Daily Challenge targeting). |
 | `ice.js` | Detects ice blocks and their HP, plans optimal ice-breaking or quad-break moves, and tracks live HP during auto-entry. |
@@ -126,7 +126,7 @@ From the Daily Challenges screen, run:
 node calibrate-daily.js
 ```
 
-This generates `daily-calibration.json` with the menu frame, tabs, calendar grid, mode panels, mode thresholds, and timing values (including `afterFocusClickDelayMs` and panel-launch animation skip keys).
+This generates `calibration-daily.json` with the menu frame, tabs, calendar grid, mode panels, mode thresholds, and timing values (including `afterFocusClickDelayMs` and panel-launch animation skip keys).
 
 ### 6. Set up the persistent browser profile (recommended, for ad blocking)
 

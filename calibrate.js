@@ -6,6 +6,7 @@ const sharp = require("sharp");
 const { BOARD } = require("./config");
 const { CALIBRATION_DIR, CALIBRATION_FILE } = require("./lib/paths");
 const {
+    DEFAULT_WINDOW_TITLE,
     DEFAULT_TIMING,
     captureScreenBuffer,
     getImageSize,
@@ -70,15 +71,88 @@ async function promptBoxByMouse(ask, label) {
     };
 }
 
-async function promptTimingMs(ask, label, fallback) {
-    const ans = await ask(`  ${label} [${fallback} ms]: `);
-    if (ans === "") return fallback;
+function hasNonEmptyObject(value) {
+    return Boolean(
+        value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        Object.keys(value).length > 0
+    );
+}
+
+function readExistingCalibration() {
+    if (!fs.existsSync(CALIBRATION_FILE)) return null;
+    try {
+        return JSON.parse(fs.readFileSync(CALIBRATION_FILE, "utf8"));
+    } catch (err) {
+        console.warn(
+            `Warning: could not read existing ${CALIBRATION_FILE} (${err.message}); using defaults.`
+        );
+        return null;
+    }
+}
+
+async function promptTimingOverride(ask, label, key, timingOverrides) {
+    const hasOverride = Object.prototype.hasOwnProperty.call(timingOverrides, key);
+    const current = hasOverride ? timingOverrides[key] : DEFAULT_TIMING[key];
+    const sourceTag = hasOverride ? "override" : "default";
+
+    const ans = await ask(`  ${label} [${current} ms, ${sourceTag}]: `);
+    if (ans === "") return;
+
+    if (ans.toLowerCase() === "default") {
+        delete timingOverrides[key];
+        console.log(`  Reset "${key}" to defaults.json (${DEFAULT_TIMING[key]} ms).`);
+        return;
+    }
+
     const val = Number(ans);
     if (!Number.isFinite(val) || val < 0) {
-        console.log(`  Invalid value "${ans}", keeping ${fallback} ms.`);
-        return fallback;
+        console.log(`  Invalid value "${ans}", keeping ${current} ms.`);
+        return;
     }
-    return Math.round(val);
+
+    const rounded = Math.round(val);
+    if (rounded === DEFAULT_TIMING[key]) {
+        delete timingOverrides[key];
+    } else {
+        timingOverrides[key] = rounded;
+    }
+}
+
+function buildFarmingCalibration({
+    windowTitle,
+    windowCheckEnabled,
+    windowRect,
+    detected,
+    existing,
+    timingOverrides
+}) {
+    const data = {
+        calibratedAt: new Date().toISOString(),
+        windowTitle,
+        windowCheckEnabled,
+        windowRect,
+        boardRect: { ...BOARD },
+        banner: detected.banner,
+        done: detected.done || null,
+        playAgain: detected.playAgain,
+        baselines: {
+            bannerFillRatio: detected.banner.fillRatio || 0.7,
+            doneFillRatio: detected.done?.fillRatio || 0.6,
+            playAgainFillRatio: detected.playAgain.fillRatio || 0.6
+        }
+    };
+
+    if (existing?.animationSkipPoint) {
+        data.animationSkipPoint = existing.animationSkipPoint;
+    }
+
+    if (hasNonEmptyObject(timingOverrides)) {
+        data.timing = timingOverrides;
+    }
+
+    return data;
 }
 
 async function main() {
@@ -86,6 +160,7 @@ async function main() {
     const { ask, close } = createPrompter();
 
     try {
+        const existing = readExistingCalibration();
         console.log("=== Microsoft Sudoku Farming Calibration ===\n");
 
         // 1. Verify OS window check and active board crop
@@ -93,7 +168,7 @@ async function main() {
         const boardScreen = await captureScreenBuffer();
         const { width: imgW, height: imgH } = await getImageSize(boardScreen);
 
-        const windowTitle = "Microsoft Sudoku";
+        const windowTitle = existing?.windowTitle || DEFAULT_WINDOW_TITLE;
         const winStatus = await isGameWindowOpen(windowTitle);
         let windowCheckEnabled = true;
 
@@ -208,8 +283,11 @@ async function main() {
             await saveCrop(compScreen, detected.playAgain, "calibrate-play-again.png");
         }
 
-        // 3. Measure transition timing by test-clicking Play Again
-        const timing = { ...DEFAULT_TIMING };
+        // 3. Optionally measure transition timing by test-clicking Play Again
+        const timingOverrides = hasNonEmptyObject(existing?.timing)
+            ? { ...existing.timing }
+            : {};
+
         const runTimingTest = (
             await ask(
                 "\nStep 3: Click Play Again now to measure new-board load timing? [Y/n]: "
@@ -248,76 +326,84 @@ async function main() {
             }
 
             if (loadedScreen) {
-                console.log(`New board detected in ${elapsed} ms.`);
-                await saveCrop(loadedScreen, BOARD, "calibrate-after-play-again.png");
-                timing.newBoardTimeoutMs = Math.max(12000, elapsed * 3);
-                timing.afterNewBoardSettleMs = Math.min(
+                const suggestedTimeout = Math.max(12000, elapsed * 3);
+                const suggestedSettle = Math.min(
                     2500,
                     Math.max(600, Math.round(elapsed * 0.35))
                 );
+                console.log(
+                    `New board detected in ${elapsed} ms ` +
+                    `(suggested if overriding defaults: newBoardTimeoutMs=${suggestedTimeout}, ` +
+                    `afterNewBoardSettleMs=${suggestedSettle}).`
+                );
+                await saveCrop(loadedScreen, BOARD, "calibrate-after-play-again.png");
             } else {
                 console.log(
-                    "Warning: did not detect the new board within 20s; keeping default timings."
+                    "Warning: did not detect the new board within 20s; leaving defaults unchanged."
                 );
             }
         }
 
-        console.log("\nAdjust timings (press Enter to keep each value):");
-        timing.afterBrowserCloseMs = await promptTimingMs(
+        console.log(
+            "\nOptional local timing overrides (Enter keeps current; type 'default' to clear an override):"
+        );
+        await promptTimingOverride(
             ask,
             "Wait after Chrome closes before checking game",
-            timing.afterBrowserCloseMs
+            "afterBrowserCloseMs",
+            timingOverrides
         );
-        timing.afterLastDigitWaitMs = await promptTimingMs(
+        await promptTimingOverride(
             ask,
             "Wait after final digit before polling completion",
-            timing.afterLastDigitWaitMs
+            "afterLastDigitWaitMs",
+            timingOverrides
         );
-        timing.completionTimeoutMs = await promptTimingMs(
+        await promptTimingOverride(
             ask,
             "Max wait for completion screen",
-            timing.completionTimeoutMs
+            "completionTimeoutMs",
+            timingOverrides
         );
-        timing.afterCompletionSettleMs = await promptTimingMs(
+        await promptTimingOverride(
             ask,
             "Settle delay before clicking Play Again",
-            timing.afterCompletionSettleMs
+            "afterCompletionSettleMs",
+            timingOverrides
         );
-        timing.newBoardTimeoutMs = await promptTimingMs(
+        await promptTimingOverride(
             ask,
             "Max wait for new board after Play Again",
-            timing.newBoardTimeoutMs
+            "newBoardTimeoutMs",
+            timingOverrides
         );
-        timing.afterNewBoardSettleMs = await promptTimingMs(
+        await promptTimingOverride(
             ask,
             "Settle delay after new board appears before scanning",
-            timing.afterNewBoardSettleMs
+            "afterNewBoardSettleMs",
+            timingOverrides
         );
-        timing.betweenGamesDelayMs = await promptTimingMs(
+        await promptTimingOverride(
             ask,
             "Extra pause between consecutive games",
-            timing.betweenGamesDelayMs
+            "betweenGamesDelayMs",
+            timingOverrides
         );
 
-        const data = {
-            calibratedAt: new Date().toISOString(),
+        const data = buildFarmingCalibration({
             windowTitle,
             windowCheckEnabled,
             windowRect,
-            boardRect: { ...BOARD },
-            banner: detected.banner,
-            done: detected.done || null,
-            playAgain: detected.playAgain,
-            baselines: {
-                bannerFillRatio: detected.banner.fillRatio || 0.7,
-                doneFillRatio: detected.done?.fillRatio || 0.6,
-                playAgainFillRatio: detected.playAgain.fillRatio || 0.6
-            },
-            timing
-        };
+            detected,
+            existing,
+            timingOverrides
+        });
 
         saveCalibration(data);
         console.log(`\nSaved calibration to: ${CALIBRATION_FILE}`);
+        if (!data.timing) {
+            console.log("No local timing overrides saved; using defaults.json.");
+        }
         console.log("You can now run `node classic.js` or `node irregular.js` with >1 completion.");
     } finally {
         close();

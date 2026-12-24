@@ -1,0 +1,48 @@
+{
+  "calibratedAt": "2026-12-23T03:37:11.713Z",
+  "menuFrameRect": {
+    "left": 26,
+    "top": 149,
+    "width": 908,
+    "height": 543
+  },
+  "selectedDayTab": {
+    "left": 99,
+    "top": 102,
+    "width": 160,
+    "height": 44
+  },
+  "calendarTab": {
+    "left": 259,
+    "top": 102,
+    "width": 184,
+    "height": 44
+  },
+  "calendarGridRect": {
+    "left": 35,
+    "top": 236,
+    "width": 890,
+    "height": 400
+  },
+  "calendarGridRows": 5,
+  "panels": {
+    "classic": {
+      "left": 37,
+      "top": 233,
+      "width": 280,
+      "height": 374
+    },
+    "irregular": {
+      "left": 340,
+      "top": 233,
+      "width": 280,
+      "height": 374
+    },
+    "ice": {
+      "left": 643,
+      "top": 233,
+      "width": 284,
+      "height": 374
+    }
+  }
+}

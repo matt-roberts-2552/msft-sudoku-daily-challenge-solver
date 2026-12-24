@@ -1,3 +1,4 @@
+const fs = require("fs");
 const readline = require("readline");
 const path = require("path");
 const {
@@ -7,8 +8,6 @@ const {
 } = require("./lib/screen");
 const {
     DAILY_CALIBRATION_FILE,
-    DEFAULT_DAILY_TIMING,
-    DEFAULT_MODE_THRESHOLDS,
     saveDailyCalibration,
     detectDailyMenuFrame,
     detectActiveTab,
@@ -21,6 +20,53 @@ const {
 
 function ask(rl, prompt) {
     return new Promise(resolve => rl.question(prompt, resolve));
+}
+
+function readExistingDailyCalibration() {
+    if (!fs.existsSync(DAILY_CALIBRATION_FILE)) return null;
+    try {
+        return JSON.parse(fs.readFileSync(DAILY_CALIBRATION_FILE, "utf8"));
+    } catch (err) {
+        console.warn(
+            `Warning: could not read existing ${DAILY_CALIBRATION_FILE} (${err.message}); using defaults.`
+        );
+        return null;
+    }
+}
+
+function hasNonEmptyObject(value) {
+    return Boolean(
+        value &&
+        typeof value === "object" &&
+        !Array.isArray(value) &&
+        Object.keys(value).length > 0
+    );
+}
+
+function buildUpdatedCalibration({ menu, calendarGridRect, calendarRows, panels, existing }) {
+    const updated = {
+        calibratedAt: new Date().toISOString(),
+        menuFrameRect: menu.menuFrameRect,
+        selectedDayTab: menu.selectedDayTab,
+        calendarTab: menu.calendarTab,
+        calendarGridRect,
+        calendarGridRows: calendarRows,
+        panels
+    };
+
+    if (existing?.focusClickPoint) {
+        updated.focusClickPoint = existing.focusClickPoint;
+    }
+
+    if (hasNonEmptyObject(existing?.modeThresholds)) {
+        updated.modeThresholds = existing.modeThresholds;
+    }
+
+    if (hasNonEmptyObject(existing?.timing)) {
+        updated.timing = existing.timing;
+    }
+
+    return updated;
 }
 
 async function main() {
@@ -56,7 +102,12 @@ async function main() {
         }
 
         const layout = getCalendarLayout(new Date());
-        const calScan = await scanCalendarIncompleteDays(calScreen, calendarGridRect, layout);
+        const calScan = await scanCalendarIncompleteDays(
+            calScreen,
+            calendarGridRect,
+            layout,
+            layout.rows
+        );
         console.log(
             `Detected ${layout.monthName} ${layout.year} (${layout.rows} rows, today=${layout.todayDay}): ` +
             `${calScan.completedDays.length} green, ${calScan.incompleteDays.length} incomplete ` +
@@ -118,16 +169,16 @@ async function main() {
         );
         console.log(`Saved Selected Date overlay: ${dayOverlayFile}`);
 
-        saveDailyCalibration({
-            calibratedAt: new Date().toISOString(),
-            menuFrameRect: menu.menuFrameRect,
-            selectedDayTab: menu.selectedDayTab,
-            calendarTab: menu.calendarTab,
-            calendarGridRect,
-            panels,
-            modeThresholds: DEFAULT_MODE_THRESHOLDS,
-            timing: DEFAULT_DAILY_TIMING
-        });
+        const existing = readExistingDailyCalibration();
+        saveDailyCalibration(
+            buildUpdatedCalibration({
+                menu,
+                calendarGridRect,
+                calendarRows: layout.rows,
+                panels,
+                existing
+            })
+        );
 
         console.log(`\nSaved ${DAILY_CALIBRATION_FILE}`);
         console.log("Inspect daily-cal-calendar.png and daily-cal-day.png to confirm boxes align.");

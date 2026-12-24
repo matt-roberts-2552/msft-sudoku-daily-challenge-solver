@@ -24,7 +24,7 @@ const {
     inspectCells
 } = require("./lib/screen");
 
-// Owned exclusively by ice.js (not overridden by calibration.json or daily-calibration.json).
+// Owned exclusively by ice.js (not overridden by calibration.json or calibration-daily.json).
 const DELAYS = {
     moveDelayMs: 100,
     clickHoldMs: 100,

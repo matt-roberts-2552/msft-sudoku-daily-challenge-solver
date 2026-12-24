@@ -1,0 +1,115 @@
+{
+  "farming": {
+    "windowTitle": "Microsoft Sudoku",
+    "sameBoardMaxDiff": 0.8,
+    "cellDetection": {
+      "emptyInsetFraction": 0.24,
+      "emptyRgbDiffThreshold": 75,
+      "emptyMaxInkFraction": 0.018,
+      "mistakeMinR": 195,
+      "mistakeMinRMinusG": 45,
+      "mistakeMinRMinusB": 20,
+      "mistakeMinPixelFraction": 0.35
+    },
+    "timing": {
+      "_section_start": "=== Starting & Entering a Puzzle ===",
+      "afterBrowserCloseMs": 1200,
+      "postCloseBoardPollMs": 300,
+      "postCloseBoardTimeoutMs": 12000,
+      "safetyCheckEveryCells": 16,
+      "farmDelayMs": 60,
+
+      "_section_completion": "=== Completion Screen Detection ===",
+      "afterLastDigitWaitMs": 800,
+      "completionPollMs": 400,
+      "completionTimeoutMs": 25000,
+      "afterCompletionSettleMs": 600,
+
+      "_section_next_board": "=== Loading the Next Puzzle ===",
+      "newBoardPollMs": 350,
+      "newBoardTimeoutMs": 4000,
+      "afterNewBoardSettleMs": 1000,
+      "betweenGamesDelayMs": 300,
+
+      "_section_repair": "=== Missing-Cell Repair ===",
+      "repairCheckWaitMs": 2200,
+      "repairMaxAttempts": 3,
+      "repairMaxMissingCells": 10,
+      "repairBetweenAttemptsMs": 600,
+
+      "_section_repair_skip": "=== Post-Repair Animation Skip ===",
+      "repairAnimStartWaitMs": 250,
+      "repairAnimStartPollMs": 200,
+      "repairAnimStartTimeoutMs": 3000,
+      "repairCompletionSkipDelayMs": 600,
+      "repairSkipRetryGapMs": 1200,
+      "repairSkipMaxRetryClicks": 3,
+
+      "_section_completion_skip": "=== Completion Animation Skip ===",
+      "completionSkipInitialDelayMs": 700,
+      "completionSkipClicks": 3,
+      "completionSkipClickGapMs": 250,
+      "completionSkipAfterMs": 300,
+
+      "_section_play_again_skip": "=== Play Again Animation Skip ===",
+      "playAgainSkipDelayMs": 650,
+      "playAgainSkipClicks": 2,
+      "playAgainSkipClickGapMs": 350
+    }
+  },
+  "daily": {
+    "baseCalendarRows": 5,
+    "modeThresholds": {
+      "classicMinBoxToNonBoxRatio": 1.45,
+      "classicMinBoxThickRatio": 0.78,
+      "classicMaxNonBoxThickCount": 10,
+      "irregularMinNonBoxThickCount": 14,
+      "irregularMaxBoxThickRatio": 0.7,
+      "minPeakLineScore": 55
+    },
+    "repairDelays": {
+      "moveDelayMs": 50,
+      "clickHoldMs": 50,
+      "clickToTypeDelayMs": 160,
+      "keyPressDelayMs": 110,
+      "cellDelayMs": 180
+    },
+    "requirementThresholds": {
+      "lowDigitConfThreshold": 0.75,
+      "lowWordConfThreshold": 0.7
+    },
+    "timing": {
+      "_section_menu_focus": "=== Menu Focus & Clicks ===",
+      "startFocusDelayMs": 1500,
+      "afterFocusClickDelayMs": 500,
+      "menuClickMoveDelayMs": 50,
+      "menuClickHoldMs": 50,
+
+      "_section_calendar_nav": "=== Calendar & Tab Navigation ===",
+      "tabSwitchWaitMs": 900,
+      "dateClickWaitMs": 1000,
+      "tabSwitchFallbackClickMs": 2000,
+      "tabSwitchTimeoutMs": 5000,
+      "afterDateToPanelDelayMs": 900,
+
+      "_section_panel_launch": "=== Launching a Challenge Panel ===",
+      "afterPanelClickDelayMs": 1300,
+      "panelLaunchTimeoutMs": 15000,
+      "panelRetryAfterMs": 5500,
+
+      "_section_panel_skip": "=== Panel Launch Animation Skip ===",
+      "panelLaunchSkipDelayMs": 650,
+      "panelLaunchSkipClicks": 2,
+      "panelLaunchSkipClickGapMs": 350,
+      "panelLaunchAnimWaitTimeoutMs": 3500,
+
+      "_section_menu_return": "=== Menu Return & Polling ===",
+      "afterMenuReturnWaitMs": 1100,
+      "menuPollMs": 350,
+
+      "_section_unused": "=== Legacy / Currently Unused ===",
+      "afterPlayClickSkipDelayMs": 350,
+      "menuTimeoutMs": 10000
+    }
+  }
+}

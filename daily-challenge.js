@@ -34,6 +34,13 @@ const {
     waitForDailyCompletionOrRepair,
     waitForBoardOrDailyMenu
 } = require("./lib/daily-flow");
+const {
+    startLogSession,
+    formatDuration,
+    logBanner,
+    logSubHeader,
+    logFooter
+} = require("./lib/logger");
 
 // Wire these three adapters to your exported helpers in classic.js, irregular.js, and ice.js.
 // See Step 4 for the exact guarded export snippet to add to each file.
@@ -425,25 +432,6 @@ async function skipPanelLaunchAnimation({
     return true;
 }
 
-const BANNER_WIDTH = 70;
-
-function logBanner(title) {
-    console.log(`\n${"=".repeat(BANNER_WIDTH)}`);
-    console.log(title);
-    console.log("=".repeat(BANNER_WIDTH));
-}
-
-function logSubHeader(title) {
-    const pad = Math.max(4, BANNER_WIDTH - title.length - 5);
-    console.log(`\n--- ${title} ${"-".repeat(pad)}`);
-}
-
-function logFooter(title) {
-    console.log("-".repeat(BANNER_WIDTH));
-    console.log(title);
-    console.log("-".repeat(BANNER_WIDTH));
-}
-
 function formatDayLabel(monthName, day, isEstimated = false) {
     if (!day) return "unknown date";
     return isEstimated ? `${monthName} ${day} (est.)` : `${monthName} ${day}`;
@@ -815,7 +803,18 @@ async function solveEnterAndWaitTargeted({
     throw new Error("Exceeded maximum targeted-entry rounds without reaching Daily Challenge completion.");
 }
 
-async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, signal }) {
+async function runFullMonthMode({
+    calibration,
+    dailyCal,
+    timing,
+    boardRect,
+    signal,
+    logSession = null
+}) {
+    const fallbackStartedMs = Date.now();
+    const getElapsedMs = () =>
+        logSession ? logSession.getElapsedMs() : Date.now() - fallbackStartedMs;
+
     const layout = getCalendarLayout(new Date());
     const maxPuzzles = layout.todayDay * 3;
     const stopKey = "Escape";
@@ -890,10 +889,11 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
         const dayLabel = formatDayLabel(layout.monthName, currentDay, isEstimatedDate);
         const daySlotNote = remainingInDay > 0 ? ` | ${remainingInDay} left on day` : "";
 
-        logBanner(
+        logBanner([
             `PUZZLE #${puzzleNum} | ${dayLabel} | Mode: ${modeCheck.mode.toUpperCase()} ` +
-            `(expected: ${expectedMode || "auto-via-Play"})${daySlotNote}`
-        );
+                `(expected: ${expectedMode || "auto-via-Play"})${daySlotNote}`,
+            `Script runtime: ${formatDuration(getElapsedMs())}`
+        ]);
         console.log(`Mode diagnostics: ${JSON.stringify(modeCheck.diagnostics)}`);
 
         if (modeCheck.mode === "unknown") {
@@ -1012,7 +1012,10 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
         }
     }
 
-    logBanner(`SESSION ENDED | ${completedCount} puzzle(s) completed`);
+    logBanner(
+        `SESSION ENDED | ${completedCount} puzzle(s) completed | ` +
+        `Total runtime: ${formatDuration(getElapsedMs())}`
+    );
 }
 
 // Add future modes here without changing main().
@@ -1051,7 +1054,8 @@ async function main() {
     const selected = MODES[modeKey];
     if (!selected) {
         console.error(`Unknown mode "${modeKey}". Supported: Enter`);
-        process.exit(1);
+        process.exitCode = 1;
+        return;
     }
 
     const calibration = loadCalibration({ required: true });
@@ -1059,21 +1063,36 @@ async function main() {
     const timing = calibration?.timing || DEFAULT_TIMING;
     const boardRect = calibration?.boardRect || BOARD;
 
-    const watcher = createExitWatcher("Escape");
+    const logSession = startLogSession({
+        fileName: "daily-challenge.log",
+        logToFile: true
+    });
+
+    let watcher = null;
     try {
+        watcher = createExitWatcher("Escape");
         await selected.run({
             calibration,
             dailyCal,
             timing,
             boardRect,
-            signal: watcher.signal
+            signal: watcher.signal,
+            logSession
         });
+    } catch (err) {
+        console.error("Daily Challenge run failed:", err.message);
+        logSession.recordErrorToFile(err);
+        process.exitCode = 1;
     } finally {
-        watcher.stop();
+        watcher?.stop();
+        if (logSession.filePath) {
+            console.log(`Saved daily challenge log to: ${logSession.filePath}`);
+        }
+        logSession.close();
     }
 }
 
 main().catch(err => {
     console.error("Daily Challenge run failed:", err.message);
-    process.exit(1);
+    process.exitCode = 1;
 });

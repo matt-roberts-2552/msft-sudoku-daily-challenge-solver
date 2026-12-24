@@ -7,3 +7,4 @@ calibration.json
 debug-*.png
 farm-stats.json
 farm-stats.corrupt-*.json
+logs/
