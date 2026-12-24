@@ -53,25 +53,36 @@
     "minPeakLineScore": 55
   },
   "timing": {
+    "_section_menu_focus": "=== Menu Focus & Clicks ===",
     "startFocusDelayMs": 1500,
-    "afterFocusClickDelayMs": 300,
+    "afterFocusClickDelayMs": 500,
     "menuClickMoveDelayMs": 50,
     "menuClickHoldMs": 50,
-    "tabSwitchWaitMs": 600,
-    "dateClickWaitMs": 700,
-    "tabSwitchFallbackClickMs": 1500,
-    "tabSwitchTimeoutMs": 3500,
-    "afterDateToPanelDelayMs": 600,
-    "afterPanelClickDelayMs": 1000,
-    "panelLaunchSkipDelayMs": 350,
+
+    "_section_calendar_nav": "=== Calendar & Tab Navigation ===",
+    "tabSwitchWaitMs": 900,
+    "dateClickWaitMs": 1000,
+    "tabSwitchFallbackClickMs": 2000,
+    "tabSwitchTimeoutMs": 5000,
+    "afterDateToPanelDelayMs": 900,
+
+    "_section_panel_launch": "=== Launching a Challenge Panel ===",
+    "afterPanelClickDelayMs": 1300,
+    "panelLaunchTimeoutMs": 15000,
+    "panelRetryAfterMs": 5500,
+
+    "_section_panel_skip": "=== Panel Launch Animation Skip ===",
+    "panelLaunchSkipDelayMs": 650,
     "panelLaunchSkipClicks": 2,
-    "panelLaunchSkipClickGapMs": 250,
-    "panelLaunchAnimWaitTimeoutMs": 2500,
-    "panelLaunchTimeoutMs": 12000,
-    "panelRetryAfterMs": 4000,
-    "afterPlayClickSkipDelayMs": 350,
-    "afterMenuReturnWaitMs": 700,
+    "panelLaunchSkipClickGapMs": 350,
+    "panelLaunchAnimWaitTimeoutMs": 3500,
+
+    "_section_menu_return": "=== Menu Return & Polling ===",
+    "afterMenuReturnWaitMs": 1100,
     "menuPollMs": 350,
+
+    "_section_unused": "=== Legacy / Currently Unused ===",
+    "afterPlayClickSkipDelayMs": 350,
     "menuTimeoutMs": 10000
   }
 }

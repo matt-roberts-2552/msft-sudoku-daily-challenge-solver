@@ -29,6 +29,7 @@ const {
     detectDailyRequirement,
     buildTargetedEntryPlan,
     enterTargetedSolution,
+    detectDailyCompletionScreen,
     clickToSkipDailyAnimation,
     waitForDailyCompletionOrRepair,
     waitForBoardOrDailyMenu
@@ -40,7 +41,6 @@ const SOLVER_ADAPTERS = {
     classic: {
         label: "Classic",
         targetedEntry: true,
-        supportsRepair: true,
         async solveOnly({ signal, timing }) {
             const classic = require("./classic");
             if (typeof classic.solveClassicPuzzle !== "function") {
@@ -60,7 +60,6 @@ const SOLVER_ADAPTERS = {
     irregular: {
         label: "Irregular",
         targetedEntry: true,
-        supportsRepair: true,
         async solveOnly({ signal, timing }) {
             const irregular = require("./irregular");
             if (typeof irregular.solveIrregularPuzzle !== "function") {
@@ -80,7 +79,6 @@ const SOLVER_ADAPTERS = {
     ice: {
         label: "Ice Breaker",
         targetedEntry: false,
-        supportsRepair: false,
         async solveAndEnter({ signal, calibration, timing, boardRect }) {
             const ice = require("./ice");
             if (typeof ice.runDailyIceBreaker !== "function") {
@@ -95,8 +93,8 @@ const SOLVER_ADAPTERS = {
                 boardRect
             });
             return {
-                queue: [],
-                solution: null,
+                queue: Array.isArray(result?.queue) ? result.queue : [],
+                solution: Array.isArray(result?.solution) ? result.solution : null,
                 aborted: Boolean(result?.aborted || signal?.aborted)
             };
         }
@@ -155,6 +153,123 @@ function getMenuClickOptions(dailyCal, signal) {
         clickHoldMs: dailyCal.timing.menuClickHoldMs ?? 50,
         signal
     };
+}
+
+async function waitForPlayOrDoneTransition({
+    completion,
+    calibration,
+    dailyCal,
+    boardRect,
+    prevFingerprint,
+    clickOpts,
+    timing,
+    signal
+}) {
+    const isPlayNext = completion.action === "play_next";
+    const label = isPlayNext ? "Play" : "Done";
+    const maxClicks = 3;
+    const retryClickAfterMs = 2500;
+    const skipRepeatEveryMs = 2000;
+    const totalTimeoutMs = Math.max(
+        timing.newBoardTimeoutMs ?? 4000,
+        dailyCal.timing.panelLaunchTimeoutMs ?? 12000
+    );
+
+    let activeBtn = completion.actionButton;
+    let clicksDone = 0;
+    let lastClickAt = 0;
+    let lastSkipAt = 0;
+    let boardStreak = 0;
+    let menuStreak = 0;
+    let lastScreen = null;
+    const start = Date.now();
+
+    const clickAction = async () => {
+        clicksDone++;
+        lastClickAt = Date.now();
+        console.log(
+            `Clicking ${label} at (${activeBtn.centerX}, ${activeBtn.centerY})` +
+            (clicksDone > 1 ? ` [retry ${clicksDone}/${maxClicks}]` : "") +
+            "..."
+        );
+        await clickScreenPoint(activeBtn.centerX, activeBtn.centerY, clickOpts);
+        await sleep(350, signal);
+    };
+
+    await clickAction();
+    if (signal?.aborted) return null;
+
+    while (Date.now() - start <= totalTimeoutMs) {
+        if (signal?.aborted) return null;
+
+        await assertGameWindowOpen(calibration);
+        lastScreen = await captureScreenBuffer();
+
+        // 1. Check Daily Challenge menu first
+        const menu = await detectDailyMenuFrame(lastScreen);
+        if (menu) {
+            menuStreak++;
+            boardStreak = 0;
+            if (menuStreak >= 2 && Date.now() - lastClickAt >= 2500) {
+                return { next: "menu", screenBuffer: lastScreen, menu };
+            }
+            await sleep(timing.newBoardPollMs ?? 350, signal);
+            continue;
+        }
+        menuStreak = 0;
+
+        // 2. Check if the new board is visible
+        const board = await isBoardVisible(lastScreen, boardRect);
+        if (board.visible) {
+            boardStreak++;
+            if (boardStreak >= 2) {
+                const fp = await computeBoardFingerprint(lastScreen, boardRect);
+                return { next: "board", screenBuffer: lastScreen, fingerprint: fp, diff: Infinity };
+            }
+            await sleep(timing.newBoardPollMs ?? 350, signal);
+            continue;
+        }
+        boardStreak = 0;
+
+        // 3. Still on Challenge Complete? Retry clicking Play/Done.
+        const stillComplete = await detectDailyCompletionScreen(lastScreen, calibration, dailyCal);
+        if (stillComplete.visible && stillComplete.actionButton) {
+            activeBtn = stillComplete.actionButton;
+            if (clicksDone < maxClicks && Date.now() - lastClickAt >= retryClickAfterMs) {
+                console.log(`  Still on Challenge Complete screen; retrying ${label} click...`);
+                await clickAction();
+                continue;
+            }
+            await sleep(timing.newBoardPollMs ?? 350, signal);
+            continue;
+        }
+
+        // 4. Dialog is gone, but neither board nor menu is up yet — click skip periodically.
+        if (isPlayNext && SKIP_ANIMATIONS && Date.now() - lastSkipAt >= skipRepeatEveryMs) {
+            lastSkipAt = Date.now();
+            await clickToSkipDailyAnimation({
+                calibration,
+                boardRect,
+                actionButton: activeBtn,
+                initialDelayMs: 0,
+                clicks: timing.playAgainSkipClicks ?? 2,
+                clickGapMs: timing.playAgainSkipClickGapMs ?? 250,
+                afterDelayMs: 0,
+                label: "Play loading animation",
+                signal
+            });
+            continue;
+        }
+
+        await sleep(timing.newBoardPollMs ?? 350, signal);
+    }
+
+    if (lastScreen) {
+        await saveDebugScreenshot(lastScreen, DEBUG_UNEXPECTED_FILE);
+    }
+    throw new Error(
+        `Timed out after ${totalTimeoutMs} ms waiting for next board or Daily Challenge menu.`
+    );
 }
 
 async function computeWindowOffset(snap, dailyCal) {
@@ -308,6 +423,30 @@ async function skipPanelLaunchAnimation({
         signal
     });
     return true;
+}
+
+const BANNER_WIDTH = 70;
+
+function logBanner(title) {
+    console.log(`\n${"=".repeat(BANNER_WIDTH)}`);
+    console.log(title);
+    console.log("=".repeat(BANNER_WIDTH));
+}
+
+function logSubHeader(title) {
+    const pad = Math.max(4, BANNER_WIDTH - title.length - 5);
+    console.log(`\n--- ${title} ${"-".repeat(pad)}`);
+}
+
+function logFooter(title) {
+    console.log("-".repeat(BANNER_WIDTH));
+    console.log(title);
+    console.log("-".repeat(BANNER_WIDTH));
+}
+
+function formatDayLabel(monthName, day, isEstimated = false) {
+    if (!day) return "unknown date";
+    return isEstimated ? `${monthName} ${day} (est.)` : `${monthName} ${day}`;
 }
 
 async function launchNextIncompleteFromMenu(
@@ -484,6 +623,11 @@ async function launchNextIncompleteFromMenu(
         return {
             status: "launched",
             day,
+            remainingInDay: remaining.length,
+            remainingModes: remaining,
+            upcomingIncompleteDays: scan.incompleteDays
+                .filter(d => d > day)
+                .sort((a, b) => a - b),
             expectedMode: nextPanel.mode,
             screenBuffer: loaded.screenBuffer,
             fingerprint: loaded.fingerprint
@@ -502,6 +646,8 @@ async function solveEnterAndWaitTargeted({
     boardRect,
     signal
 }) {
+    logSubHeader("Requirement Detection & Solve");
+
     let requirement = await detectDailyRequirement(
         initialBoardSnap,
         calibration,
@@ -511,8 +657,12 @@ async function solveEnterAndWaitTargeted({
     );
 
     if (requirement.found) {
+        const lowConfNote =
+            typeof requirement.confidence === "number" && requirement.confidence < 0.7
+                ? " [LOW CONFIDENCE]"
+                : "";
         console.log(
-            `  Requirement detected: ${requirement.rawText} (conf=${requirement.confidence})`
+            `  Requirement detected: ${requirement.rawText} (conf=${requirement.confidence})${lowConfNote}`
         );
     }
 
@@ -535,8 +685,12 @@ async function solveEnterAndWaitTargeted({
         );
 
         if (requirement.found) {
+            const lowConfNote =
+                typeof requirement.confidence === "number" && requirement.confidence < 0.7
+                    ? " [LOW CONFIDENCE]"
+                    : "";
             console.log(
-                `  Requirement detected (post-close): ${requirement.rawText} (conf=${requirement.confidence})`
+                `  Requirement detected (post-close): ${requirement.rawText} (conf=${requirement.confidence})${lowConfNote}`
             );
         } else {
             console.warn(
@@ -587,10 +741,9 @@ async function solveEnterAndWaitTargeted({
         const groupDesc = groupsToEnter
             .map(g => `${g.label}(${g.cells.length})`)
             .join(", ");
-        console.log(
-            `  [Round ${round + 1}] Entering ${plan.strategy}: ${groupDesc} ` +
-            `[${totalRoundCells} cell(s)]`
-        );
+
+        logSubHeader(`Round ${round + 1}: Entry (${plan.strategy})`);
+        console.log(`  Groups: ${groupDesc} [${totalRoundCells} cell(s)]`);
 
         const entry = await enterTargetedSolution({
             groups: groupsToEnter,
@@ -624,7 +777,6 @@ async function solveEnterAndWaitTargeted({
             boardRect,
             queue: enteredQueue,
             solution: solved.solution,
-            supportsRepair: adapter.supportsRepair,
             returnOnFilledBoard: hasMoreGroups && !entry.completedEarly,
             skipInitialAnimation: !entry.completedEarly,
             timing,
@@ -669,9 +821,9 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
     const stopKey = "Escape";
     const clickOpts = getMenuClickOptions(dailyCal, signal);
 
-    console.log(
-        `\nStarting Daily Challenges for ${layout.monthName} 1–${layout.todayDay}, ${layout.year} ` +
-        `(max ${maxPuzzles} puzzles). Press ${stopKey} to abort.`
+    logBanner(
+        `DAILY CHALLENGE SESSION | ${layout.monthName} 1–${layout.todayDay}, ${layout.year} ` +
+        `(max ${maxPuzzles} puzzles) | Press ${stopKey} to abort`
     );
 
     const startFocusDelayMs = Math.max(0, dailyCal.timing.startFocusDelayMs ?? 1500);
@@ -685,12 +837,17 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
 
     let completedCount = 0;
     let inPuzzle = false;
+    let currentDay = null;
+    let remainingInDay = 0;
+    let isEstimatedDate = false;
+    let upcomingIncompleteDays = [];
     let expectedMode = null;
     let currentBoardSnap = null;
     let prevFingerprint = null;
 
     while (completedCount < maxPuzzles && !signal?.aborted) {
         if (!inPuzzle) {
+            logSubHeader("Menu & Puzzle Launch");
             await assertGameWindowOpen(calibration);
             const launch = await launchNextIncompleteFromMenu(
                 calibration,
@@ -703,7 +860,7 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
 
             if (launch.status === "aborted" || signal?.aborted) break;
             if (launch.status === "all_done") {
-                console.log(`\nAll Daily Challenges through ${layout.monthName} ${layout.todayDay} are complete!`);
+                logBanner(`ALL DAILY CHALLENGES THROUGH ${layout.monthName.toUpperCase()} ${layout.todayDay} ARE COMPLETE!`);
                 break;
             }
 
@@ -717,6 +874,10 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
             }
 
             inPuzzle = true;
+            currentDay = launch.day;
+            remainingInDay = launch.remainingInDay;
+            isEstimatedDate = false;
+            upcomingIncompleteDays = [...(launch.upcomingIncompleteDays || [])];
             expectedMode = launch.expectedMode;
             currentBoardSnap = await captureScreenBuffer();
             prevFingerprint = launch.fingerprint;
@@ -725,10 +886,15 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
         // Detect actual game mode directly from the active board
         const snap = currentBoardSnap || await captureScreenBuffer();
         const modeCheck = await detectActiveBoardMode(snap, boardRect, dailyCal.modeThresholds);
-        console.log(
-            `\n[Daily #${completedCount + 1}] Detected mode: ${modeCheck.mode} ` +
-            `(expected: ${expectedMode || "auto-via-Play"}) | ${JSON.stringify(modeCheck.diagnostics)}`
+        const puzzleNum = completedCount + 1;
+        const dayLabel = formatDayLabel(layout.monthName, currentDay, isEstimatedDate);
+        const daySlotNote = remainingInDay > 0 ? ` | ${remainingInDay} left on day` : "";
+
+        logBanner(
+            `PUZZLE #${puzzleNum} | ${dayLabel} | Mode: ${modeCheck.mode.toUpperCase()} ` +
+            `(expected: ${expectedMode || "auto-via-Play"})${daySlotNote}`
         );
+        console.log(`Mode diagnostics: ${JSON.stringify(modeCheck.diagnostics)}`);
 
         if (modeCheck.mode === "unknown") {
             await saveDebugScreenshot(snap, DEBUG_DAILY_MODE_FILE);
@@ -761,6 +927,7 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
                 signal
             });
         } else {
+            logSubHeader(`${adapter.label}: Solve & Enter`);
             const solveResult = await adapter.solveAndEnter({
                 signal,
                 calibration,
@@ -769,13 +936,13 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
             });
             if (solveResult?.aborted || signal?.aborted) break;
 
+            logSubHeader("Completion Check");
             completion = await waitForDailyCompletionOrRepair({
                 calibration,
                 dailyCal,
                 boardRect,
                 queue: solveResult?.queue || [],
                 solution: solveResult?.solution || null,
-                supportsRepair: adapter.supportsRepair,
                 timing,
                 skipAnimations: SKIP_ANIMATIONS,
                 signal
@@ -784,78 +951,68 @@ async function runFullMonthMode({ calibration, dailyCal, timing, boardRect, sign
 
         if (!completion || signal?.aborted) break;
         completedCount++;
-        console.log(
-            `Daily #${completedCount} (${adapter.label}) completed -> action: ${completion.action}` +
+        logFooter(
+            `END PUZZLE #${completedCount} | ${dayLabel} | ${adapter.label} | ` +
+            `action: ${completion.action}` +
             (completion.repairsDone > 0 ? ` (repaired ${completion.repairsDone}x)` : "")
         );
 
         await sleep(timing.afterCompletionSettleMs ?? 300, signal);
         if (signal?.aborted) break;
 
-        const btn = completion.actionButton;
-        console.log(
-            `Clicking ${completion.action === "play_next" ? "Play" : "Done"} at (${btn.centerX}, ${btn.centerY})...`
-        );
-        await clickScreenPoint(btn.centerX, btn.centerY, clickOpts);
+        logSubHeader("Transition to Next Screen");
+        const afterPlay = await waitForPlayOrDoneTransition({
+            completion,
+            calibration,
+            dailyCal,
+            boardRect,
+            prevFingerprint,
+            clickOpts,
+            timing,
+            signal
+        });
 
-        if (completion.action === "play_next") {
-            if (SKIP_ANIMATIONS) {
-                await clickToSkipDailyAnimation({
-                    calibration,
-                    boardRect,
-                    actionButton: btn,
-                    initialDelayMs: timing.playAgainSkipDelayMs ?? 350,
-                    clicks: timing.playAgainSkipClicks ?? 2,
-                    clickGapMs: timing.playAgainSkipClickGapMs ?? 250,
-                    afterDelayMs: 0,
-                    label: "Play loading animation",
-                    signal
-                });
-            }
+        if (!afterPlay || signal?.aborted) break;
 
-            const afterPlay = await waitForBoardOrDailyMenu({
-                calibration,
-                dailyCal,
-                boardRect,
-                prevFingerprint,
-                requireBoard: false,
-                menuConfirmAfterMs: 2500,
-                timeoutMs: Math.max(timing.newBoardTimeoutMs ?? 4000, dailyCal.timing.panelLaunchTimeoutMs ?? 12000),
-                pollMs: timing.newBoardPollMs ?? 350,
+        if (completion.action === "play_next" && afterPlay.next === "board") {
+            await sleep(
+                (timing.afterNewBoardSettleMs ?? 600) + (timing.betweenGamesDelayMs ?? 100),
                 signal
-            });
-
-            if (!afterPlay || signal?.aborted) break;
-
-            if (afterPlay.next === "board") {
-                await sleep(
-                    (timing.afterNewBoardSettleMs ?? 600) + (timing.betweenGamesDelayMs ?? 100),
-                    signal
-                );
-                inPuzzle = true;
-                expectedMode = null; // Chained via Play; rely on live board detection
-                currentBoardSnap = await captureScreenBuffer();
-                prevFingerprint = afterPlay.fingerprint;
-            } else {
-                // Play returned to the Daily Challenge menu (e.g., end of day); scan Calendar next
-                console.log("Returned to Daily Challenge menu; checking Calendar for remaining days...");
-                await sleep(dailyCal.timing.afterMenuReturnWaitMs ?? 700, signal);
-                inPuzzle = false;
-                expectedMode = null;
-                currentBoardSnap = null;
-                prevFingerprint = null;
+            );
+            inPuzzle = true;
+            remainingInDay--;
+            if (remainingInDay <= 0) {
+                if (upcomingIncompleteDays.length > 0) {
+                    currentDay = upcomingIncompleteDays.shift();
+                    remainingInDay = 3; // Assumed 3 puzzles per day until returning to menu
+                    isEstimatedDate = true;
+                } else {
+                    currentDay = null;
+                    remainingInDay = 0;
+                    isEstimatedDate = false;
+                }
             }
+            expectedMode = null; // Chained via Play; rely on live board detection
+            currentBoardSnap = await captureScreenBuffer();
+            prevFingerprint = afterPlay.fingerprint;
         } else {
-            // Done-only screen: return to menu and verify Calendar tab
+            // Done-only screen or Play returned to the Daily Challenge menu
+            if (completion.action === "play_next") {
+                console.log("Returned to Daily Challenge menu; checking Calendar for remaining days...");
+            }
             await sleep(dailyCal.timing.afterMenuReturnWaitMs ?? 700, signal);
             inPuzzle = false;
+            currentDay = null;
+            remainingInDay = 0;
+            isEstimatedDate = false;
+            upcomingIncompleteDays = [];
             expectedMode = null;
             currentBoardSnap = null;
             prevFingerprint = null;
         }
     }
 
-    console.log(`\nDaily Challenge session ended: ${completedCount} puzzle(s) completed.`);
+    logBanner(`SESSION ENDED | ${completedCount} puzzle(s) completed`);
 }
 
 // Add future modes here without changing main().

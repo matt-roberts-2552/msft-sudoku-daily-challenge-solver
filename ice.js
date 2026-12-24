@@ -1,17 +1,36 @@
 const sharp = require("sharp");
 const readline = require("readline");
-const { CROP_FILE, CONTRAST_FILE } = require("./lib/paths");
 const { captureBoard, createContrastImage } = require("./lib/image");
 const { withSudokuPage, scanBoard } = require("./lib/browser");
 const { solve, validateGivens, printBoard } = require("./lib/solver");
+const { BOARD } = require("./config");
+const { CROP_FILE, CONTRAST_FILE, DEBUG_UNEXPECTED_FILE } = require("./lib/paths");
 const {
     sleep,
     promptShouldEnter,
     createExitWatcher,
+    getCellCoords,
     focusBoard,
-    typeDigitAtCell
+    clickScreenPoint,
+    typeDigitAtCell,
+    pressKey
 } = require("./lib/input");
-const { assertGameWindowOpen } = require("./lib/screen");
+const {
+    assertGameWindowOpen,
+    captureScreenBuffer,
+    saveDebugScreenshot,
+    isBoardVisible,
+    inspectCells
+} = require("./lib/screen");
+
+// Owned exclusively by ice.js (not overridden by calibration.json or daily-calibration.json).
+const DELAYS = {
+    moveDelayMs: 100,
+    clickHoldMs: 100,
+    clickToTypeDelayMs: 200,
+    keyPressDelayMs: 150,
+    cellDelayMs: 750
+};
 
 const DRY_RUN = false;
 const MAX_MOVES = 30;
@@ -32,12 +51,6 @@ const ICE_EDGE_DIFF_THRESHOLD = 22;   // secondary diagnostic metric
 // Starting crack-coverage cutoffs (verify in `n` mode via the sorted log).
 const ICE_HP_3_MAX_CRACK = 0.025;     // <= 2.5% crack pixels -> 3 HP (intact)
 const ICE_HP_2_MAX_CRACK = 0.15;     // <= 15% crack pixels -> 2 HP (partly cracked)
-
-const DELAYS = {
-    cellDelayMs: 700,
-    clickToTypeDelayMs: 100,
-    keyPressDelayMs: 80
-};
 
 // ---------- ICE DETECTION ----------
 
@@ -404,6 +417,78 @@ async function detectIce(bounds) {
     return ice;
 }
 
+const OCCUPIED_CELL_INSET_FRACTION = 0.20;
+const OCCUPIED_DARK_LUM_THRESHOLD = 120;
+const OCCUPIED_MIN_DARK_FRACTION = 0.02;
+
+async function detectOccupiedNonIceCells(bounds, ice) {
+    const { data, info } = await sharp(CROP_FILE)
+        .removeAlpha()
+        .raw()
+        .toBuffer({ resolveWithObject: true });
+
+    const { width, height, channels } = info;
+    const iceSet = new Set(ice.map(block => block.index));
+    const occupied = [];
+
+    for (let row = 0; row < 9; row++) {
+        for (let col = 0; col < 9; col++) {
+            const index = row * 9 + col;
+            if (iceSet.has(index)) continue;
+
+            const colLeft = col === 0
+                ? bounds.left
+                : (bounds.xCenters[col - 1] + bounds.xCenters[col]) / 2;
+            const colRight = col === 8
+                ? bounds.right
+                : (bounds.xCenters[col] + bounds.xCenters[col + 1]) / 2;
+            const rowTop = row === 0
+                ? bounds.top
+                : (bounds.yCenters[row - 1] + bounds.yCenters[row]) / 2;
+            const rowBottom = row === 8
+                ? bounds.bottom
+                : (bounds.yCenters[row] + bounds.yCenters[row + 1]) / 2;
+
+            const cellWidth = colRight - colLeft;
+            const cellHeight = rowBottom - rowTop;
+            const padX = cellWidth * OCCUPIED_CELL_INSET_FRACTION;
+            const padY = cellHeight * OCCUPIED_CELL_INSET_FRACTION;
+
+            const xStart = Math.max(0, Math.floor(colLeft + padX));
+            const xEnd = Math.min(width, Math.ceil(colRight - padX));
+            const yStart = Math.max(0, Math.floor(rowTop + padY));
+            const yEnd = Math.min(height, Math.ceil(rowBottom - padY));
+
+            let sampleCount = 0;
+            let darkCount = 0;
+
+            for (let y = yStart; y < yEnd; y++) {
+                for (let x = xStart; x < xEnd; x++) {
+                    const offset = (y * width + x) * channels;
+                    const lum =
+                        0.299 * data[offset] +
+                        0.587 * data[offset + 1] +
+                        0.114 * data[offset + 2];
+
+                    sampleCount++;
+                    if (lum < OCCUPIED_DARK_LUM_THRESHOLD) {
+                        darkCount++;
+                    }
+                }
+            }
+
+            if (sampleCount === 0) continue;
+
+            const darkFraction = darkCount / sampleCount;
+            if (darkFraction >= OCCUPIED_MIN_DARK_FRACTION) {
+                occupied.push({ index, row, col, darkFraction });
+            }
+        }
+    }
+
+    return occupied;
+}
+
 // ---------- MOVE OPTIMIZATION ----------
 
 function getAffectedIce(moveIndex, ice, healthByIndex) {
@@ -423,7 +508,7 @@ function getAffectedIce(moveIndex, ice, healthByIndex) {
     return affected;
 }
 
-function planIceMoves(original, solution, ice, maxMoves) {
+function planIceMoves(original, solution, ice, maxMoves, extraBlocked = new Set()) {
     const healthByIndex = new Array(81).fill(0);
 
     for (const block of ice) {
@@ -435,7 +520,7 @@ function planIceMoves(original, solution, ice, maxMoves) {
     const remainingMoves = [];
 
     for (let index = 0; index < 81; index++) {
-        if (original[index] !== 0) continue;
+        if (original[index] !== 0 || extraBlocked.has(index)) continue;
 
         remainingMoves.push({
             index,
@@ -457,8 +542,6 @@ function planIceMoves(original, solution, ice, maxMoves) {
         let bestScore = -Infinity;
 
         for (const move of remainingMoves) {
-            // Never pick a cell that still has ice on it.
-            // Once earlier moves lower its HP to 0, it becomes eligible.
             if (healthByIndex[move.index] > 0) continue;
 
             const affected = getAffectedIce(
@@ -483,11 +566,6 @@ function planIceMoves(original, solution, ice, maxMoves) {
 
             if (damage === 0) continue;
 
-            // Strict priority:
-            // 1. Most living ice blocks hit per move (minimizes total moves
-            //    and avoids wasting turns on isolated 1-HP blocks)
-            // 2. Highest combined HP among hit blocks (chips thick ice early)
-            // 3. Immediate destroys (opens newly playable cells)
             const score = damage * 10000 + hpSum * 100 + destroyed;
 
             if (score > bestScore) {
@@ -505,7 +583,6 @@ function planIceMoves(original, solution, ice, maxMoves) {
 
         if (!bestMove) break;
 
-        // Simulate the chosen move and record exact HP transitions for logging.
         bestMove.impacts = bestMove.affected.map(index => {
             const before = healthByIndex[index];
             const after = Math.max(0, before - 1);
@@ -600,12 +677,13 @@ function planSetupForTarget(
     original,
     solution,
     ice,
-    maxSetupMoves
+    maxSetupMoves,
+    extraBlocked = new Set()
 ) {
     if (maxSetupMoves < 0) return null;
 
     const targetSet = new Set(targetBlocks.map(block => block.index));
-    const blocked = new Set(ice.map(block => block.index));
+    const blocked = new Set([...ice.map(block => block.index), ...extraBlocked]);
 
     const healthByIndex = new Array(81).fill(0);
     for (const block of ice) {
@@ -783,14 +861,14 @@ function getFourBlockCombinations(hits) {
     return combos;
 }
 
-function planQuadBreakMoves(original, solution, ice, maxMoves) {
+function planQuadBreakMoves(original, solution, ice, maxMoves, extraBlocked = new Set()) {
     if (ice.length < 4) {
         throw new Error(
             `Cannot break 4 ice blocks in one move: only ${ice.length} ice block(s) detected.`
         );
     }
 
-    const blocked = new Set(ice.map(block => block.index));
+    const blocked = new Set([...ice.map(block => block.index), ...extraBlocked]);
     let bestResult = null;
 
     for (let targetCell = 0; targetCell < 81; targetCell++) {
@@ -811,7 +889,8 @@ function planQuadBreakMoves(original, solution, ice, maxMoves) {
                 original,
                 solution,
                 ice,
-                maxMoves - 1
+                maxMoves - 1,
+                extraBlocked
             );
 
             if (!candidate) continue;
@@ -850,18 +929,177 @@ function planQuadBreakMoves(original, solution, ice, maxMoves) {
 
 // ---------- ENTER SELECTED MOVES ----------
 
+async function verifyCellStateAfterMove(move, boardRect, calibration, signal) {
+    if (signal?.aborted) return { status: "aborted", cell: null, screen: null };
+    if (calibration) await assertGameWindowOpen(calibration);
+
+    const screen = await captureScreenBuffer();
+    const boardCheck = await isBoardVisible(screen, boardRect);
+    if (!boardCheck.visible) {
+        return { status: "board_gone", cell: null, screen };
+    }
+
+    const res = await inspectCells(screen, boardRect, [move.index]);
+    const cell = res.cells[0] || null;
+    if (!cell) {
+        return { status: "unknown", cell: null, screen };
+    }
+    if (cell.isMistake) {
+        return { status: "mistake", cell, screen };
+    }
+    if (cell.isEmpty) {
+        return { status: "empty", cell, screen };
+    }
+    return { status: "ok", cell, screen };
+}
+
+async function clearCellDigit(row, col, { boardRect, delays, signal }) {
+    const { x, y } = getCellCoords(row, col, boardRect);
+
+    const clicked = await clickScreenPoint(x, y, {
+        moveDelayMs: delays.moveDelayMs ?? 50,
+        clickHoldMs: delays.clickHoldMs ?? 50,
+        signal
+    });
+    if (!clicked || signal?.aborted) return false;
+
+    await sleep(delays.clickToTypeDelayMs ?? 160, signal);
+    if (signal?.aborted) return false;
+
+    return pressKey("backspace", {
+        keyPressDelayMs: delays.keyPressDelayMs ?? 110,
+        afterDelayMs: 120,
+        signal
+    });
+}
+
+async function enterAndVerifyMove({
+    move,
+    boardRect,
+    calibration,
+    delays,
+    signal,
+    delayedFlushWaitMs = 600,
+    maxRetries = 2
+}) {
+    const label = `C${move.col + 1}R${move.row + 1}`;
+    const fullCellDelayMs = Math.max(0, delays.cellDelayMs ?? 700);
+    const initialSettleMs = Math.min(fullCellDelayMs, 260);
+    const typingDelays = { ...delays, cellDelayMs: initialSettleMs };
+
+    const typed = await typeDigitAtCell(
+        move.row,
+        move.col,
+        move.digit,
+        { ...typingDelays, boardRect, signal }
+    );
+    if (!typed || signal?.aborted) {
+        return { status: signal?.aborted ? "aborted" : "failed" };
+    }
+
+    let verifyStart = Date.now();
+    let check = await verifyCellStateAfterMove(move, boardRect, calibration, signal);
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        if (check.status === "aborted" || signal?.aborted) {
+            return { status: "aborted" };
+        }
+        if (check.status === "ok" || check.status === "board_gone" || check.status === "unknown") {
+            break;
+        }
+
+        if (check.status === "empty") {
+            // Wait before re-typing so a buffered keystroke lands in this cell instead of shifting.
+            console.log(
+                `  ${label} still empty after typing ${move.digit}; waiting ${delayedFlushWaitMs}ms before retry ${attempt}/${maxRetries}...`
+            );
+            await sleep(delayedFlushWaitMs, signal);
+            if (signal?.aborted) return { status: "aborted" };
+
+            check = await verifyCellStateAfterMove(move, boardRect, calibration, signal);
+            if (check.status === "ok" || check.status === "board_gone") {
+                break;
+            }
+            if (check.status === "empty") {
+                const retried = await typeDigitAtCell(
+                    move.row,
+                    move.col,
+                    move.digit,
+                    { ...typingDelays, boardRect, signal }
+                );
+                if (!retried || signal?.aborted) return { status: "aborted" };
+                verifyStart = Date.now();
+                check = await verifyCellStateAfterMove(move, boardRect, calibration, signal);
+                continue;
+            }
+        }
+
+        if (check.status === "mistake") {
+            console.warn(
+                `  Warning: mistake tile at ${label} (medRGB=${check.cell.medRGB}, ` +
+                `mistake=${(check.cell.mistakeFraction * 100).toFixed(1)}%). ` +
+                `Clearing and retrying ${move.digit} (${attempt}/${maxRetries})...`
+            );
+            if (calibration) await assertGameWindowOpen(calibration);
+            const cleared = await clearCellDigit(move.row, move.col, {
+                boardRect,
+                delays,
+                signal
+            });
+            if (!cleared || signal?.aborted) return { status: "aborted" };
+
+            const retried = await typeDigitAtCell(
+                move.row,
+                move.col,
+                move.digit,
+                { ...typingDelays, boardRect, signal }
+            );
+            if (!retried || signal?.aborted) return { status: "aborted" };
+            verifyStart = Date.now();
+            check = await verifyCellStateAfterMove(move, boardRect, calibration, signal);
+        }
+    }
+
+    if (check.status === "mistake") {
+        if (check.screen) {
+            await saveDebugScreenshot(check.screen, DEBUG_UNEXPECTED_FILE);
+        }
+        throw new Error(
+            `Cell ${label} still shows a mistake tile after clearing and re-typing ${move.digit} ` +
+            `(medRGB=${check.cell.medRGB}). Stopping safely.`
+        );
+    }
+
+    if (check.status !== "board_gone" && check.status !== "aborted") {
+        const remainingDelayMs = Math.max(
+            0,
+            (fullCellDelayMs - initialSettleMs) - (Date.now() - verifyStart)
+        );
+        if (remainingDelayMs > 0) {
+            await sleep(remainingDelayMs, signal);
+        }
+    }
+
+    return { status: check.status };
+}
+
 async function enterMoves(moves, original, ice, options = {}) {
     const {
         signal: externalSignal = null,
+        boardRect = null,
+        calibration = null,
         focusDelayMs = 3000,
         focusMessage = `Focus the game window. Starting in ${focusDelayMs / 1000} seconds...`,
-        delays = DELAYS
+        delays = DELAYS,
+        extraBlocked = new Set()
     } = options;
 
     if (!moves.length) {
         console.log("No useful ice-breaking moves were found.");
         return { entered: 0, aborted: Boolean(externalSignal?.aborted) };
     }
+
+    const activeBoardRect = boardRect || calibration?.boardRect || BOARD;
 
     // Track live HP as moves are actually entered so cleared ice cells
     // become playable while still-iced cells remain protected.
@@ -871,6 +1109,14 @@ async function enterMoves(moves, original, ice, options = {}) {
     }
 
     const filled = new Set();
+    const firstPlayableMove = moves.find(
+        move =>
+            healthByIndex[move.index] <= 0 &&
+            original[move.index] === 0 &&
+            !filled.has(move.index) &&
+            !extraBlocked.has(move.index)
+    ) || null;
+
     const shouldType = !DRY_RUN && AUTO_ENTER_MOVES;
     // Reuse daily-challenge.js Escape watcher when an external signal is supplied so
     // two raw-mode listeners do not compete on process.stdin.
@@ -880,8 +1126,11 @@ async function enterMoves(moves, original, ice, options = {}) {
     let entered = 0;
 
     try {
-        if (shouldType && !signal?.aborted) {
-            await focusBoard(focusDelayMs, focusMessage, signal);
+        if (shouldType && firstPlayableMove && !signal?.aborted) {
+            await focusBoard(focusDelayMs, focusMessage, signal, {
+                boardRect: activeBoardRect,
+                targetCell: firstPlayableMove
+            });
         }
 
         for (const move of moves) {
@@ -895,7 +1144,7 @@ async function enterMoves(moves, original, ice, options = {}) {
                 continue;
             }
 
-            if (original[move.index] !== 0 || filled.has(move.index)) {
+            if (original[move.index] !== 0 || filled.has(move.index) || extraBlocked.has(move.index)) {
                 continue;
             }
 
@@ -905,14 +1154,17 @@ async function enterMoves(moves, original, ice, options = {}) {
             );
 
             if (shouldType) {
-                const typed = await typeDigitAtCell(
-                    move.row,
-                    move.col,
-                    move.digit,
-                    { ...delays, signal }
-                );
+                const outcome = await enterAndVerifyMove({
+                    move,
+                    boardRect: activeBoardRect,
+                    calibration,
+                    delays,
+                    signal
+                });
 
-                if (typed) {
+                if (outcome.status === "aborted" || signal?.aborted) break;
+
+                if (outcome.status === "ok" || outcome.status === "board_gone" || outcome.status === "unknown") {
                     filled.add(move.index);
                     entered++;
 
@@ -922,14 +1174,16 @@ async function enterMoves(moves, original, ice, options = {}) {
                             healthByIndex[block.index] - 1
                         );
                     }
-                } else if (!signal?.aborted) {
-                    console.log(
-                        `Warning: typeDigitAtCell returned false at ` +
-                        `C${move.col + 1}R${move.row + 1}.`
+
+                    if (outcome.status === "board_gone") {
+                        break;
+                    }
+                } else {
+                    console.warn(
+                        `Warning: C${move.col + 1}R${move.row + 1} could not be verified (${outcome.status}); ` +
+                        "leaving dependent ice HP unchanged."
                     );
                 }
-
-                if (signal?.aborted) break;
             } else {
                 filled.add(move.index);
                 entered++;
@@ -1007,39 +1261,73 @@ async function promptIceMode() {
 // ---------- MAIN ----------
 
 async function solveAndPlanIce(mode) {
-    await captureBoard(CROP_FILE);
-    await createContrastImage({
-        inputFile: CROP_FILE,
-        outputFile: CONTRAST_FILE,
-        multiplier: CONTRAST_MULTIPLIER,
-        offset: CONTRAST_OFFSET
-    });
+    let bounds = null;
+    let ice = [];
+    let original = null;
+    const maxRecaptures = 2;
 
-    const bounds = await detectBoardBounds();
-    const ice = await detectIce(bounds);
+    for (let captureAttempt = 1; captureAttempt <= maxRecaptures + 1; captureAttempt++) {
+        await captureBoard(CROP_FILE);
+        await createContrastImage({
+            inputFile: CROP_FILE,
+            outputFile: CONTRAST_FILE,
+            multiplier: CONTRAST_MULTIPLIER,
+            offset: CONTRAST_OFFSET
+        });
 
-    if (ice.length === 0) {
-        throw new Error(
-            "No ice blocks detected. Adjust isIceColor() and " +
-            "ICE_MIN_PIXEL_FRACTION for your game's colors."
-        );
+        bounds = await detectBoardBounds();
+        ice = await detectIce(bounds);
+
+        if (ice.length === 0) {
+            throw new Error(
+                "No ice blocks detected. Adjust isIceColor() and " +
+                "ICE_MIN_PIXEL_FRACTION for your game's colors."
+            );
+        }
+
+        if (mode === "a4" && ice.length < 4) {
+            throw new Error(
+                `Cannot break 4 ice blocks in one move: only ${ice.length} ice block(s) detected.`
+            );
+        }
+
+        try {
+            original = await withSudokuPage(
+                SUDOKU_URL,
+                CONTRAST_FILE,
+                page => scanBoard(page, CONTRAST_FILE, SCAN_PATH, {
+                    logGrid: true,
+                    retryImages: [CROP_FILE]
+                    // Optional escape hatch ONLY if an actual blue ice tile repeatedly scans as "O"/"0":
+                    // allowZeroAtIndices: ice.map(block => block.index)
+                }),
+                { uploadWaitMs: 1000 }
+            );
+            break;
+        } catch (err) {
+            if (err.code !== "INVALID_SCAN_VALUE" || captureAttempt > maxRecaptures) {
+                throw err;
+            }
+            console.warn(
+                `\nRe-capturing board (${captureAttempt}/${maxRecaptures}) after invalid scan: ${err.message}`
+            );
+            await sleep(700);
+        }
     }
 
-    if (mode === "a4" && ice.length < 4) {
-        throw new Error(
-            `Cannot break 4 ice blocks in one move: only ${ice.length} ice block(s) detected.`
+    const occupiedNonIce = await detectOccupiedNonIceCells(bounds, ice);
+    const missedGivens = occupiedNonIce.filter(cell => original[cell.index] === 0);
+    const extraBlocked = new Set(missedGivens.map(cell => cell.index));
+
+    if (missedGivens.length > 0) {
+        const desc = missedGivens
+            .map(c => `C${c.col + 1}R${c.row + 1} (dark=${(c.darkFraction * 100).toFixed(1)}%)`)
+            .join(", ");
+        console.warn(
+            `\nWarning: ${missedGivens.length} non-ice cell(s) appear occupied in ${CROP_FILE} ` +
+            `but scanned as empty/O: ${desc}. Excluding from playable moves.`
         );
     }
-
-    const original = await withSudokuPage(
-        SUDOKU_URL,
-        CONTRAST_FILE,
-        page => scanBoard(page, CONTRAST_FILE, SCAN_PATH, {
-            treatOAsZero: true,
-            logGrid: true
-        }),
-        { uploadWaitMs: 1000 }
-    );
 
     validateGivens(original);
 
@@ -1054,8 +1342,8 @@ async function solveAndPlanIce(mode) {
     printBoard(solution, "Solved Sudoku:");
 
     const result = mode === "a4"
-        ? planQuadBreakMoves(original, solution, ice, MAX_MOVES)
-        : planIceMoves(original, solution, ice, MAX_MOVES);
+        ? planQuadBreakMoves(original, solution, ice, MAX_MOVES, extraBlocked)
+        : planIceMoves(original, solution, ice, MAX_MOVES, extraBlocked);
 
     const { plan, healthByIndex } = result;
 
@@ -1105,14 +1393,19 @@ async function solveAndPlanIce(mode) {
         }
     }
 
-    return { original, solution, ice, result, plan };
+    return { original, solution, ice, result, plan, extraBlocked };
 }
 
-async function runDailyIceBreaker({ signal = null, calibration = null, timing = null } = {}) {
-    if (signal?.aborted) return { aborted: true };
+async function runDailyIceBreaker({
+    signal = null,
+    calibration = null,
+    timing = null,
+    boardRect = null
+} = {}) {
+    if (signal?.aborted) return { queue: [], solution: null, aborted: true };
 
-    const { original, ice, plan } = await solveAndPlanIce("");
-    if (signal?.aborted) return { aborted: true };
+    const { original, solution, ice, plan, extraBlocked } = await solveAndPlanIce("");
+    if (signal?.aborted) return { queue: [], solution: null, aborted: true };
 
     if (plan.length === 0) {
         throw new Error("No remaining ice can be hit from an empty cell.");
@@ -1124,7 +1417,7 @@ async function runDailyIceBreaker({ signal = null, calibration = null, timing = 
 
     console.log("\nChrome is closed. Preparing to enter Daily Ice Breaker moves...");
     await sleep(timing?.afterBrowserCloseMs ?? 300, signal);
-    if (signal?.aborted) return { aborted: true };
+    if (signal?.aborted) return { queue: [], solution: null, aborted: true };
 
     if (calibration) {
         await assertGameWindowOpen(calibration);
@@ -1132,17 +1425,30 @@ async function runDailyIceBreaker({ signal = null, calibration = null, timing = 
 
     const entry = await enterMoves(plan, original, ice, {
         signal,
-        focusDelayMs: 600,
+        boardRect: boardRect || calibration?.boardRect || null,
+        focusDelayMs: 300,
         focusMessage: "Preparing to enter Ice Breaker moves...",
-        delays: DELAYS
+        delays: DELAYS,
+        extraBlocked
     });
 
-    return { aborted: Boolean(entry?.aborted || signal?.aborted) };
+    const queue = plan.map(move => ({
+        index: move.index,
+        row: move.row,
+        col: move.col,
+        digit: move.digit
+    }));
+
+    return {
+        queue,
+        solution,
+        aborted: Boolean(entry?.aborted || signal?.aborted)
+    };
 }
 
 async function main() {
     const mode = await promptIceMode();
-    const { original, ice, plan } = await solveAndPlanIce(mode);
+    const { original, ice, plan, extraBlocked } = await solveAndPlanIce(mode);
 
     if (plan.length === 0) {
         console.log("No remaining ice can be hit from an empty cell.");
@@ -1169,7 +1475,7 @@ async function main() {
     }
 
     console.log("\nChrome is closed. Preparing to enter planned moves...");
-    await enterMoves(plan, original, ice);
+    await enterMoves(plan, original, ice, { extraBlocked });
 }
 
 if (require.main === module) {
