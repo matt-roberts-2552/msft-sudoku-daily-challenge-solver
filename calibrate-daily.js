@@ -3,11 +3,13 @@ const readline = require("readline");
 const path = require("path");
 const {
     captureScreenBuffer,
+    saveDebugScreenshot,
     getImageSize,
     renderCalibrationOverlay
 } = require("./lib/screen");
 const {
     DAILY_CALIBRATION_FILE,
+    DEBUG_DAILY_MODE_FILE,
     saveDailyCalibration,
     detectDailyMenuFrame,
     detectActiveTab,
@@ -69,7 +71,19 @@ function buildUpdatedCalibration({ menu, calendarGridRect, calendarRows, panels,
     return updated;
 }
 
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function captureAfterDelay(delayMs, label) {
+    const secs = (delayMs / 1000).toFixed(1);
+    console.log(`Switch back to Microsoft Sudoku (${label}) — capturing in ${secs}s...`);
+    await sleep(delayMs);
+    return captureScreenBuffer();
+}
+
 async function main() {
+    const CAPTURE_DELAY_MS = 3000;
     const rl = readline.createInterface({
         input: process.stdin,
         output: process.stdout
@@ -79,15 +93,17 @@ async function main() {
         console.log("=== Daily Challenge Calibration ===");
         await ask(
             rl,
-            "1) Open Microsoft Sudoku -> Daily Challenges -> CALENDAR tab, then press Enter: "
+            "1) Open Microsoft Sudoku -> Daily Challenges -> CALENDAR tab, press Enter, then tab back: "
         );
 
-        const calScreen = await captureScreenBuffer();
+        const calScreen = await captureAfterDelay(CAPTURE_DELAY_MS, "Calendar tab");
         const { width, height } = await getImageSize(calScreen);
         const menu = await detectDailyMenuFrame(calScreen);
         if (!menu) {
+            await saveDebugScreenshot(calScreen, DEBUG_DAILY_MODE_FILE);
             throw new Error(
-                "Could not detect the Daily Challenge yellow-orange frame on the Calendar tab."
+                "Could not detect the Daily Challenge yellow-orange frame on the Calendar tab " +
+                `(saved ${DEBUG_DAILY_MODE_FILE}).`
             );
         }
 
@@ -98,7 +114,11 @@ async function main() {
 
         const calendarGridRect = await detectCalendarGridRect(calScreen, menu.menuFrameRect);
         if (!calendarGridRect) {
-            throw new Error("Could not detect the calendar grid inside the yellow frame.");
+            await saveDebugScreenshot(calScreen, DEBUG_DAILY_MODE_FILE);
+            throw new Error(
+                "Could not detect the calendar grid inside the yellow frame " +
+                `(saved ${DEBUG_DAILY_MODE_FILE}).`
+            );
         }
 
         const layout = getCalendarLayout(new Date());
@@ -119,6 +139,7 @@ async function main() {
             calScreen,
             { left: 0, top: 0, width, height },
             [
+                { rect: menu.menuFrameRect, color: "#ffff00" },
                 { rect: menu.selectedDayTab, color: "#00ffff" },
                 { rect: menu.calendarTab, color: "#00ff00" },
                 { rect: calendarGridRect, color: "#ff00ff" },
@@ -133,14 +154,38 @@ async function main() {
 
         await ask(
             rl,
-            "\n2) Now click the SELECTED DATE tab (showing Classic / Irregular / Ice Breaker), then press Enter: "
+            "\n2) Click the SELECTED DATE tab (showing Classic / Irregular / Ice Breaker), press Enter, then tab back: "
         );
 
-        const dayScreen = await captureScreenBuffer();
-        const panels = await detectDayPanelRects(dayScreen, menu.menuFrameRect);
+        const dayScreen = await captureAfterDelay(CAPTURE_DELAY_MS, "Selected Date tab");
+        const dayMenu = await detectDailyMenuFrame(dayScreen);
+        if (dayMenu) {
+            const dx = Math.abs(dayMenu.menuFrameRect.left - menu.menuFrameRect.left);
+            const dy = Math.abs(dayMenu.menuFrameRect.top - menu.menuFrameRect.top);
+            const dw = Math.abs(dayMenu.menuFrameRect.width - menu.menuFrameRect.width);
+            const dh = Math.abs(dayMenu.menuFrameRect.height - menu.menuFrameRect.height);
+            if (dx > 4 || dy > 4 || dw > 20 || dh > 20) {
+                console.warn(
+                    `Warning: Daily Challenge frame shifted between Calendar and Selected Date captures ` +
+                    `(dx=${dx}, dy=${dy}, dw=${dw}, dh=${dh}).`
+                );
+            }
+
+            const dayTabState = await detectActiveTab(dayScreen, dayMenu);
+            if (dayTabState !== "selected_day") {
+                console.warn(
+                    `Warning: detected active tab as "${dayTabState}" (expected "selected_day").`
+                );
+            }
+        }
+
+        const effectiveDayMenu = dayMenu || menu;
+        const panels = await detectDayPanelRects(dayScreen, effectiveDayMenu.menuFrameRect);
         if (!panels) {
+            await saveDebugScreenshot(dayScreen, DEBUG_DAILY_MODE_FILE);
             throw new Error(
-                "Could not detect the 3 challenge panels (Classic, Irregular, Ice Breaker)."
+                "Could not detect the 3 challenge panels (Classic, Irregular, Ice Breaker) " +
+                `(saved ${DEBUG_DAILY_MODE_FILE}).`
             );
         }
 
@@ -159,8 +204,9 @@ async function main() {
             dayScreen,
             { left: 0, top: 0, width, height },
             [
-                { rect: menu.selectedDayTab, color: "#00ff00" },
-                { rect: menu.calendarTab, color: "#00ffff" },
+                { rect: effectiveDayMenu.menuFrameRect, color: "#ffff00" },
+                { rect: effectiveDayMenu.selectedDayTab, color: "#00ff00" },
+                { rect: effectiveDayMenu.calendarTab, color: "#00ffff" },
                 { rect: panels.classic, color: "#3399ff" },
                 { rect: panels.irregular, color: "#cc66ff" },
                 { rect: panels.ice, color: "#00cccc" }

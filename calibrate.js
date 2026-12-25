@@ -3,7 +3,6 @@ const path = require("path");
 const readline = require("readline");
 const robot = require("robotjs");
 const sharp = require("sharp");
-const { BOARD } = require("./config");
 const { CALIBRATION_DIR, CALIBRATION_FILE } = require("./lib/paths");
 const {
     DEFAULT_WINDOW_TITLE,
@@ -13,11 +12,14 @@ const {
     clampRect,
     isGameWindowOpen,
     isBoardVisible,
+    detectBoardRectInScreen,
     findCompletionElementsInScreen,
     saveCalibration,
     renderCalibrationOverlay
 } = require("./lib/screen");
 const { sleep, clickScreenPoint } = require("./lib/input");
+
+const CAPTURE_DELAY_MS = 3000;
 
 function createPrompter() {
     const rl = readline.createInterface({
@@ -34,6 +36,88 @@ function createPrompter() {
     };
 }
 
+function normalizeRect(rect) {
+    return {
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height)
+    };
+}
+
+function padRectLocal(rect, padX, padY, imgWidth, imgHeight) {
+    return clampRect(
+        {
+            left: rect.left - padX,
+            top: rect.top - padY,
+            width: rect.width + padX * 2,
+            height: rect.height + padY * 2
+        },
+        imgWidth,
+        imgHeight
+    );
+}
+
+function computeUnionWindowRect(rects, imgWidth, imgHeight, padX = 180, padY = 120) {
+    const valid = rects.filter(Boolean);
+    if (valid.length === 0) {
+        return { left: 0, top: 0, width: imgWidth, height: imgHeight };
+    }
+
+    const left = Math.min(...valid.map(r => r.left));
+    const top = Math.min(...valid.map(r => r.top));
+    const right = Math.max(...valid.map(r => r.left + r.width));
+    const bottom = Math.max(...valid.map(r => r.top + r.height));
+
+    return padRectLocal(
+        { left, top, width: right - left, height: bottom - top },
+        padX,
+        padY,
+        imgWidth,
+        imgHeight
+    );
+}
+
+function carryForwardSkipPoint(existing, newBoardRect) {
+    const pt = existing?.animationSkipPoint;
+    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
+        return null;
+    }
+
+    let x = pt.x;
+    let y = pt.y;
+    const oldBoard = existing?.boardRect;
+    if (
+        oldBoard &&
+        Number.isFinite(oldBoard.left) &&
+        Number.isFinite(oldBoard.top) &&
+        Number.isFinite(oldBoard.width) &&
+        Number.isFinite(oldBoard.height)
+    ) {
+        x += newBoardRect.left + newBoardRect.width / 2 - (oldBoard.left + oldBoard.width / 2);
+        y += newBoardRect.top + newBoardRect.height / 2 - (oldBoard.top + oldBoard.height / 2);
+    }
+
+    return {
+        x: Math.max(
+            newBoardRect.left + 20,
+            Math.min(newBoardRect.left + newBoardRect.width - 20, Math.round(x))
+        ),
+        y: Math.max(
+            newBoardRect.top + 20,
+            Math.min(newBoardRect.top + newBoardRect.height - 20, Math.round(y))
+        )
+    };
+}
+
+async function captureAfterTabDelay(delayMs = CAPTURE_DELAY_MS) {
+    console.log(
+        `Tab into Microsoft Sudoku now — capturing in ${(delayMs / 1000).toFixed(1)}s...`
+    );
+    await sleep(delayMs);
+    return captureScreenBuffer();
+}
+
 async function saveCrop(screenBuffer, rect, filename) {
     const { width: imgW, height: imgH } = await getImageSize(screenBuffer);
     const safe = clampRect(rect, imgW, imgH);
@@ -46,6 +130,45 @@ async function saveCrop(screenBuffer, rect, filename) {
 
     console.log(`Saved ${out} (${safe.left}, ${safe.top}, ${safe.width}x${safe.height})`);
     return safe;
+}
+
+async function saveBoardPreview(screenBuffer, boardRect, imgW, imgH) {
+    await saveCrop(screenBuffer, boardRect, "calibrate-board.png");
+    const previewRect = padRectLocal(boardRect, 60, 60, imgW, imgH);
+    const boardOverlayPath = path.join(CALIBRATION_DIR, "calibrate-board-overlay.png");
+
+    await renderCalibrationOverlay(
+        screenBuffer,
+        previewRect,
+        [{ rect: boardRect, color: "#00ff00" }],
+        boardOverlayPath
+    );
+    console.log(`Saved board overlay: ${boardOverlayPath} (green = detected boardRect)`);
+}
+
+async function saveCompletionArtifacts(compScreen, windowRect, detected) {
+    await saveCrop(compScreen, windowRect, "calibrate-window-completion.png");
+    await saveCrop(compScreen, detected.banner, "calibrate-banner.png");
+    if (detected.done) {
+        await saveCrop(compScreen, detected.done, "calibrate-done.png");
+    }
+    await saveCrop(compScreen, detected.playAgain, "calibrate-play-again.png");
+
+    const overlayPath = path.join(CALIBRATION_DIR, "calibrate-overlay.png");
+    await renderCalibrationOverlay(
+        compScreen,
+        windowRect,
+        [
+            { rect: detected.banner, color: "#0088ff" },
+            { rect: detected.done, color: "#00ffff" },
+            { rect: detected.playAgain, color: "#ff8800" }
+        ],
+        overlayPath
+    );
+    console.log(
+        `\nSaved visual overlay: ${overlayPath}\n` +
+        "  (blue = Congratulations banner, cyan = Done, orange = Play Again)"
+    );
 }
 
 async function promptBoxByMouse(ask, label) {
@@ -124,16 +247,21 @@ function buildFarmingCalibration({
     windowTitle,
     windowCheckEnabled,
     windowRect,
+    boardRect,
     detected,
     existing,
     timingOverrides
 }) {
+    const nowIso = new Date().toISOString();
+    const cleanBoard = normalizeRect(boardRect);
+
     const data = {
-        calibratedAt: new Date().toISOString(),
+        calibratedAt: nowIso,
+        boardRectUpdatedAt: nowIso,
         windowTitle,
         windowCheckEnabled,
-        windowRect,
-        boardRect: { ...BOARD },
+        windowRect: normalizeRect(windowRect),
+        boardRect: cleanBoard,
         banner: detected.banner,
         done: detected.done || null,
         playAgain: detected.playAgain,
@@ -144,8 +272,9 @@ function buildFarmingCalibration({
         }
     };
 
-    if (existing?.animationSkipPoint) {
-        data.animationSkipPoint = existing.animationSkipPoint;
+    const skipPoint = carryForwardSkipPoint(existing, cleanBoard);
+    if (skipPoint) {
+        data.animationSkipPoint = skipPoint;
     }
 
     if (hasNonEmptyObject(timingOverrides)) {
@@ -161,11 +290,14 @@ async function main() {
 
     try {
         const existing = readExistingCalibration();
-        console.log("=== Microsoft Sudoku Farming Calibration ===\n");
+        console.log("=== Microsoft Sudoku Board & Farming Calibration ===\n");
 
-        // 1. Verify OS window check and active board crop
-        await ask("Step 1: Open an active Sudoku board in Microsoft Sudoku, then press Enter: ");
-        const boardScreen = await captureScreenBuffer();
+        // 1. Verify OS window check and auto-detect active boardRect
+        await ask(
+            "Step 1: Open an active Sudoku board in Microsoft Sudoku, press Enter, " +
+            "then tab back into the game window: "
+        );
+        const boardScreen = await captureAfterTabDelay();
         const { width: imgW, height: imgH } = await getImageSize(boardScreen);
 
         const windowTitle = existing?.windowTitle || DEFAULT_WINDOW_TITLE;
@@ -182,48 +314,64 @@ async function main() {
             windowCheckEnabled = disable === "n" || disable === "no";
         }
 
-        const boardCheck = await isBoardVisible(boardScreen, BOARD);
+        const autoBoard = await detectBoardRectInScreen(boardScreen);
+        let boardRect = null;
+
+        if (autoBoard) {
+            boardRect = normalizeRect(autoBoard);
+            console.log(
+                `\nAuto-detected boardRect: (${boardRect.left}, ${boardRect.top}, ` +
+                `${boardRect.width}x${boardRect.height}) | ` +
+                `lines=${autoBoard.visibility.verticalLines}V/${autoBoard.visibility.horizontalLines}H, ` +
+                `avgLineFrac=${autoBoard.metrics.avgLineFrac}, posErr=${autoBoard.metrics.posErr}px`
+            );
+            await saveBoardPreview(boardScreen, boardRect, imgW, imgH);
+
+            const boardLooksRight = (
+                await ask("Check calibrate-board-overlay.png. Do the green borders frame the board accurately? [Y/n]: ")
+            ).toLowerCase();
+
+            if (boardLooksRight === "n" || boardLooksRight === "no") {
+                boardRect = normalizeRect(
+                    await promptBoxByMouse(ask, "the outer 9x9 Sudoku board border")
+                );
+                await saveBoardPreview(boardScreen, boardRect, imgW, imgH);
+            }
+        } else {
+            console.log("\nCould not auto-detect the Sudoku board on screen.");
+            const useManualBoard = (
+                await ask("Capture the 9x9 board bounds manually with mouse hover? [Y/n]: ")
+            ).toLowerCase();
+
+            if (useManualBoard === "n" || useManualBoard === "no") {
+                throw new Error("Calibration cancelled — board bounds not detected.");
+            }
+
+            boardRect = normalizeRect(
+                await promptBoxByMouse(ask, "the outer 9x9 Sudoku board border")
+            );
+            await saveBoardPreview(boardScreen, boardRect, imgW, imgH);
+        }
+
+        const finalBoardCheck = await isBoardVisible(boardScreen, boardRect);
         console.log(
-            `Board line check: visible=${boardCheck.visible} ` +
-            `(${boardCheck.verticalLines}V/${boardCheck.horizontalLines}H lines, ` +
-            `contrast=${boardCheck.contrast})`
-        );
-        await saveCrop(boardScreen, BOARD, "calibrate-board.png");
-
-        // Search box covering the whole game window around BOARD
-        const defaultWindowRect = clampRect(
-            {
-                left: BOARD.left - 120,
-                top: BOARD.top - 300,
-                width: BOARD.width + 240,
-                height: BOARD.height + 520
-            },
-            imgW,
-            imgH
+            `Board line check: visible=${finalBoardCheck.visible} ` +
+            `(${finalBoardCheck.verticalLines}V/${finalBoardCheck.horizontalLines}H lines, ` +
+            `contrast=${finalBoardCheck.contrast})`
         );
 
-        const customWin = (
-            await ask(
-                "Use auto search region around BOARD for the game window? [Y/n]: "
-            )
-        ).toLowerCase();
+        const step1PreviewRect = padRectLocal(boardRect, 180, 260, imgW, imgH);
+        await saveCrop(boardScreen, step1PreviewRect, "calibrate-window-board.png");
 
-        const windowRect =
-            customWin === "n" || customWin === "no"
-                ? await promptBoxByMouse(ask, "the Microsoft Sudoku window")
-                : defaultWindowRect;
-
-        await saveCrop(boardScreen, windowRect, "calibrate-window-board.png");
-
-        // 2. Capture completion screen & detect button + banner
+        // 2. Capture completion screen & search full screen so windowRect never clips buttons
         await ask(
             "\nStep 2: Finish a puzzle so the Congratulations / Done / Play Again " +
-            "screen is visible, then press Enter: "
+            "screen is visible, press Enter, then tab back into the game window: "
         );
-        const compScreen = await captureScreenBuffer();
-        await saveCrop(compScreen, windowRect, "calibrate-window-completion.png");
+        const compScreen = await captureAfterTabDelay();
+        const fullScreenRect = { left: 0, top: 0, width: imgW, height: imgH };
 
-        let detected = await findCompletionElementsInScreen(compScreen, windowRect);
+        let detected = await findCompletionElementsInScreen(compScreen, fullScreenRect);
 
         if (detected) {
             console.log("\nAuto-detected completion screen elements:");
@@ -246,27 +394,12 @@ async function main() {
             detected = { banner, done, playAgain };
         }
 
-        await saveCrop(compScreen, detected.banner, "calibrate-banner.png");
-        if (detected.done) {
-            await saveCrop(compScreen, detected.done, "calibrate-done.png");
-        }
-        await saveCrop(compScreen, detected.playAgain, "calibrate-play-again.png");
-
-        const overlayPath = path.join(CALIBRATION_DIR, "calibrate-overlay.png");
-        await renderCalibrationOverlay(
-            compScreen,
-            windowRect,
-            [
-                { rect: detected.banner, color: "#0088ff" },
-                { rect: detected.done, color: "#00ffff" },
-                { rect: detected.playAgain, color: "#ff8800" }
-            ],
-            overlayPath
+        let windowRect = computeUnionWindowRect(
+            [boardRect, detected.banner, detected.done, detected.playAgain],
+            imgW,
+            imgH
         );
-        console.log(
-            `\nSaved visual overlay: ${overlayPath}\n` +
-            "  (blue = Congratulations banner, cyan = Done, orange = Play Again)"
-        );
+        await saveCompletionArtifacts(compScreen, windowRect, detected);
 
         const looksRight = (
             await ask("Open the cropped images to check. Do the boxes look correct? [Y/n]: ")
@@ -278,9 +411,12 @@ async function main() {
             const playAgain = await promptBoxByMouse(ask, 'the orange "Play Again" button');
             detected = { banner, done, playAgain };
 
-            await saveCrop(compScreen, detected.banner, "calibrate-banner.png");
-            await saveCrop(compScreen, detected.done, "calibrate-done.png");
-            await saveCrop(compScreen, detected.playAgain, "calibrate-play-again.png");
+            windowRect = computeUnionWindowRect(
+                [boardRect, detected.banner, detected.done, detected.playAgain],
+                imgW,
+                imgH
+            );
+            await saveCompletionArtifacts(compScreen, windowRect, detected);
         }
 
         // 3. Optionally measure transition timing by test-clicking Play Again
@@ -311,7 +447,7 @@ async function main() {
             while (Date.now() - t0 <= 20000) {
                 await sleep(250);
                 const snap = await captureScreenBuffer();
-                const check = await isBoardVisible(snap, BOARD);
+                const check = await isBoardVisible(snap, boardRect);
 
                 if (check.visible) {
                     streak++;
@@ -336,7 +472,7 @@ async function main() {
                     `(suggested if overriding defaults: newBoardTimeoutMs=${suggestedTimeout}, ` +
                     `afterNewBoardSettleMs=${suggestedSettle}).`
                 );
-                await saveCrop(loadedScreen, BOARD, "calibrate-after-play-again.png");
+                await saveCrop(loadedScreen, boardRect, "calibrate-after-play-again.png");
             } else {
                 console.log(
                     "Warning: did not detect the new board within 20s; leaving defaults unchanged."
@@ -394,6 +530,7 @@ async function main() {
             windowTitle,
             windowCheckEnabled,
             windowRect,
+            boardRect,
             detected,
             existing,
             timingOverrides
@@ -404,7 +541,7 @@ async function main() {
         if (!data.timing) {
             console.log("No local timing overrides saved; using defaults.json.");
         }
-        console.log("You can now run `node classic.js` or `node irregular.js` with >1 completion.");
+        console.log("You can now run `node classic.js`, `node irregular.js`, or `node daily-challenge.js`.");
     } finally {
         close();
     }
