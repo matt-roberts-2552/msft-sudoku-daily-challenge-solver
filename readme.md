@@ -1,8 +1,18 @@
-# Microsoft Sudoku Daily Challenge Solver
+# Microsoft Sudoku Achievement Solver
 
 A collection of Node.js scripts designed to automate **Daily Challenges**, **achievements**, and **repeated puzzle farming** in **Microsoft Sudoku for Windows**.
 
 The scripts locate your Sudoku board, capture and clean up a screenshot, scan the puzzle via a temporary Chrome window, solve it, and automatically enter the solution for you—advancing through consecutive puzzles or an entire month of Daily Challenges with minimal babysitting.
+
+## Completion Time Estimates
+
+- **Daily Challenges** — ~4 hours total for all monthly medal achievements:
+  - **Diamond** (full month) — 1 medal × ~35 min
+  - **Gold** — 7 medals × ~23 min each *(~2 hr 41 min)*
+  - **Silver** — 2 medals × ~13 min each *(~26 min)*
+  - **Bronze** — 2 medals × ~5 min each *(~10 min)*
+- **500 Puzzles Completed** — <4 hours total (~30 sec per Easy Classic puzzle in farming mode). Will be less than 500 since you should complete the miscellaneous other achievements first.
+- **Other Achievements** — ~1-2 hours total (These involve changing various settings and doing a limited number of puzzles in each category and difficulty level)
 
 ## Features
 
